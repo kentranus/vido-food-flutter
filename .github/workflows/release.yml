@@ -1,0 +1,212 @@
+# VIDO Food: POS — cloud release build (no laptop needed).
+# Run from github.com → Actions → "Release — VIDO Food: POS" → Run workflow.
+#   platform:     ios | android | both
+#   build_name:   marketing version, e.g. 1.1.0 (blank = read from pubspec.yaml)
+#   build_number: integer, must increase every upload (blank = 100 + run number)
+# iOS  → signed IPA uploaded straight to TestFlight (App Store Connect).
+# Android → signed APK + AAB attached to a GitHub Release (and Play internal track
+#           when the PLAY_SERVICE_ACCOUNT_JSON secret exists).
+name: "Release — VIDO Food: POS"
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: "Build which platform?"
+        type: choice
+        default: both
+        options: [both, ios, android]
+      build_name:
+        description: "Version (e.g. 1.1.0). Blank = pubspec.yaml"
+        type: string
+        default: ""
+      build_number:
+        description: "Build number (blank = 100 + run number)"
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+env:
+  FLUTTER_VERSION: "3.44.0"
+
+jobs:
+  version:
+    name: Resolve version
+    runs-on: ubuntu-latest
+    outputs:
+      build_name: ${{ steps.v.outputs.build_name }}
+      build_number: ${{ steps.v.outputs.build_number }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        run: |
+          name="${{ inputs.build_name }}"
+          [ -z "$name" ] && name=$(grep '^version:' pubspec.yaml | sed -E 's/version: *//; s/\+.*//')
+          num="${{ inputs.build_number }}"
+          [ -z "$num" ] && num=$(( ${{ github.run_number }} + 100 ))
+          echo "build_name=$name" >> "$GITHUB_OUTPUT"
+          echo "build_number=$num" >> "$GITHUB_OUTPUT"
+          echo "→ $name ($num)"
+
+  ios:
+    name: iOS → TestFlight
+    if: inputs.platform == 'ios' || inputs.platform == 'both'
+    needs: version
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      BUILD_NAME: ${{ needs.version.outputs.build_name }}
+      BUILD_NUMBER: ${{ needs.version.outputs.build_number }}
+      ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Firebase config (from secret, never committed)
+        run: echo "${{ secrets.GOOGLE_SERVICE_INFO_PLIST_B64 }}" | base64 -d > ios/Runner/GoogleService-Info.plist
+
+      - name: Import signing certificate into a temporary keychain
+        env:
+          P12_B64: ${{ secrets.IOS_DIST_P12_B64 }}
+          P12_PASSWORD: ${{ secrets.IOS_DIST_P12_PASSWORD }}
+        run: |
+          KC="$RUNNER_TEMP/build.keychain-db"; KCPASS=$(uuidgen)
+          echo "$P12_B64" | base64 -d > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KCPASS" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "$KCPASS" "$KC"
+          security import "$RUNNER_TEMP/cert.p12" -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k "$KC"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KCPASS" "$KC" >/dev/null
+          security list-keychains -d user -s "$KC" login.keychain-db
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security find-identity -v -p codesigning "$KC"
+
+      - name: App Store Connect API key
+        run: |
+          mkdir -p ~/private_keys
+          echo "${{ secrets.ASC_KEY_P8_B64 }}" | base64 -d > ~/private_keys/AuthKey_${ASC_KEY_ID}.p8
+          chmod 600 ~/private_keys/AuthKey_${ASC_KEY_ID}.p8
+
+      - name: Flutter config + pods
+        run: |
+          flutter pub get
+          flutter build ios --release --config-only --build-name="$BUILD_NAME" --build-number="$BUILD_NUMBER"
+          cd ios && pod install
+
+      - name: Archive (automatic signing via ASC API key)
+        run: |
+          xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Release \
+            -destination 'generic/platform=iOS' -archivePath build/Runner.xcarchive archive \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath ~/private_keys/AuthKey_${ASC_KEY_ID}.p8 \
+            -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+            CODE_SIGN_STYLE=Automatic DEVELOPMENT_TEAM=B8ASH5DFLT
+
+      - name: Export IPA
+        run: |
+          xcodebuild -exportArchive -archivePath build/Runner.xcarchive -exportPath build/ipa \
+            -exportOptionsPlist ios/ExportOptions.plist \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath ~/private_keys/AuthKey_${ASC_KEY_ID}.p8 \
+            -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+          ls -la build/ipa
+
+      - name: Upload to TestFlight
+        run: |
+          IPA=$(ls build/ipa/*.ipa | head -1)
+          xcrun altool --upload-app --type ios -f "$IPA" --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vido-food-pos-ios-${{ env.BUILD_NAME }}-${{ env.BUILD_NUMBER }}
+          path: build/ipa/*.ipa
+          retention-days: 30
+
+      - name: Clean up keychain
+        if: always()
+        run: security delete-keychain "$RUNNER_TEMP/build.keychain-db" 2>/dev/null || true
+
+  android:
+    name: Android → signed APK + AAB
+    if: inputs.platform == 'android' || inputs.platform == 'both'
+    needs: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      BUILD_NAME: ${{ needs.version.outputs.build_name }}
+      BUILD_NUMBER: ${{ needs.version.outputs.build_number }}
+      PLAY_SA: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Firebase config (from secret, never committed)
+        run: echo "${{ secrets.GOOGLE_SERVICES_JSON_B64 }}" | base64 -d > android/app/google-services.json
+
+      - name: Upload keystore (from secret, never committed)
+        run: |
+          echo "${{ secrets.ANDROID_KEYSTORE_B64 }}" | base64 -d > android/upload.jks
+          cat > android/key.properties <<EOF
+          storeFile=upload.jks
+          storeType=PKCS12
+          storePassword=${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          keyAlias=upload
+          keyPassword=${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          EOF
+
+      - name: Build
+        run: |
+          flutter pub get
+          flutter build appbundle --release --build-name="$BUILD_NAME" --build-number="$BUILD_NUMBER"
+          flutter build apk --release --build-name="$BUILD_NAME" --build-number="$BUILD_NUMBER"
+          cp build/app/outputs/bundle/release/app-release.aab "vido-food-pos-${BUILD_NAME}-${BUILD_NUMBER}.aab"
+          cp build/app/outputs/flutter-apk/app-release.apk "vido-food-pos-${BUILD_NAME}-${BUILD_NUMBER}.apk"
+          cp build/app/outputs/flutter-apk/app-release.apk vido-food-pos.apk
+
+      - name: Verify release signature
+        run: |
+          $ANDROID_HOME/build-tools/$(ls $ANDROID_HOME/build-tools | sort -V | tail -1)/apksigner verify --print-certs vido-food-pos.apk | grep -E 'Signer #1 certificate DN'
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: pos-v${{ env.BUILD_NAME }}-${{ env.BUILD_NUMBER }}
+          name: "VIDO Food: POS ${{ env.BUILD_NAME }} (${{ env.BUILD_NUMBER }}) — signed"
+          body: |
+            Release-signed Android build of **VIDO Food: POS** (Kiosk included).
+            - `.apk` → install directly on Android (Settings → allow this source).
+            - `.aab` → upload to Google Play Console.
+            Stable link: https://github.com/${{ github.repository }}/releases/latest/download/vido-food-pos.apk
+          files: |
+            vido-food-pos.apk
+            vido-food-pos-${{ env.BUILD_NAME }}-${{ env.BUILD_NUMBER }}.apk
+            vido-food-pos-${{ env.BUILD_NAME }}-${{ env.BUILD_NUMBER }}.aab
+          make_latest: true
+
+      - name: Google Play (internal track) — only when PLAY_SERVICE_ACCOUNT_JSON is set
+        if: env.PLAY_SA != ''
+        uses: r0adkll/upload-google-play@v1
+        with:
+          serviceAccountJsonPlainText: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+          packageName: com.vido.food
+          releaseFiles: build/app/outputs/bundle/release/app-release.aab
+          track: internal
+          status: completed
