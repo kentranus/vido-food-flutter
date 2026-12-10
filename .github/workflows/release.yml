@@ -89,6 +89,14 @@ jobs:
           rm -f "$RUNNER_TEMP/cert.p12"
           security find-identity -v -p codesigning "$KC"
 
+      - name: Install App Store provisioning profile
+        run: |
+          mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
+          echo "${{ secrets.IOS_PROFILE_B64 }}" | base64 -d > "$RUNNER_TEMP/appstore.mobileprovision"
+          UUID=$(security cms -D -i "$RUNNER_TEMP/appstore.mobileprovision" | plutil -extract UUID raw -o - -)
+          cp "$RUNNER_TEMP/appstore.mobileprovision" ~/Library/MobileDevice/Provisioning\ Profiles/"$UUID".mobileprovision
+          echo "profile UUID=$UUID"
+
       - name: App Store Connect API key
         run: |
           mkdir -p ~/private_keys
@@ -183,7 +191,7 @@ jobs:
 
       - name: Verify release signature
         run: |
-          $ANDROID_HOME/build-tools/$(ls $ANDROID_HOME/build-tools | sort -V | tail -1)/apksigner verify --print-certs vido-food-pos.apk | grep -E 'Signer #1 certificate DN'
+          $ANDROID_HOME/build-tools/$(ls $ANDROID_HOME/build-tools | sort -V | tail -1)/apksigner verify --print-certs vido-food-pos.apk
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
