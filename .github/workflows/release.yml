@@ -54,7 +54,7 @@ jobs:
     name: iOS → TestFlight
     if: inputs.platform == 'ios' || inputs.platform == 'both'
     needs: version
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 60
     env:
       BUILD_NAME: ${{ needs.version.outputs.build_name }}
@@ -63,6 +63,12 @@ jobs:
       ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Select newest Xcode (App Store Connect requires iOS 26 SDK)
+        run: |
+          XC=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1)
+          [ -n "$XC" ] && sudo xcode-select -s "$XC"
+          xcodebuild -version
 
       - uses: subosito/flutter-action@v2
         with:
