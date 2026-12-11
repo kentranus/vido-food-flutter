@@ -9,6 +9,7 @@ import '../pax.dart';
 import '../services/staff_store.dart';
 import '../ui/pos_theme.dart';
 import '../ui/pos_widgets.dart';
+import 'account_tab.dart';
 import 'default_menu.dart';
 import 'kiosk_setup.dart';
 import 'order_models.dart' show money;
@@ -39,6 +40,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     (id: 'ordering', label: 'Online Ordering', icon: Icons.schedule),
     (id: 'kiosk', label: 'Kiosk Setup', icon: Icons.storefront),
     (id: 'device', label: 'Device Mode', icon: Icons.devices),
+    (id: 'account', label: 'Account', icon: Icons.person_outline),
     (id: 'about', label: 'About', icon: Icons.info_outline),
   ];
 
@@ -99,6 +101,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       'ordering' => _OrderingTab(storefront: _sec('storefront'), onSaved: _load),
       'kiosk' => const KioskSetupPanel(),
       'device' => _DeviceTab(onEnterKiosk: widget.onEnterKiosk),
+      'account' => const AccountTab(),
       _ => const _AboutTab(),
     };
     return Container(color: c.bg, child: child);
@@ -1017,6 +1020,7 @@ class _AboutTab extends StatelessWidget {
       _h(c, 'About'),
       row('App', 'Vido Food — POS + Kiosk'),
       row('Account', Api.instance.storeName),
+      row('Signed in as', Api.instance.accountEmail.isEmpty ? '—' : Api.instance.accountEmail),
       row('Store ID', Api.instance.store?.id ?? '—'),
       row('Business type', Api.instance.isFullService ? 'Full-service' : 'Quick-service'),
       row('Backend', Api.instance.baseUrl),

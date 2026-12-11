@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import '../api.dart';
 import '../ui/pos_theme.dart';
 import '../ui/pos_widgets.dart';
+import 'forgot_password.dart';
 
 /// Cloud Login — faithful port of React CloudLoginScreen (OnlineOrders.jsx).
 /// Links the device to a restaurant account (one-time). Dark card, brand row,
@@ -35,33 +36,16 @@ class _CloudLoginScreenState extends State<CloudLoginScreen> {
   }
 
   Future<void> _forgot() async {
-    final c = PT.c;
-    final ctrl = TextEditingController(text: _email.text.trim());
-    final email = await showDialog<String>(
-      context: context,
-      builder: (_) => AlertDialog(
-        backgroundColor: c.panel,
-        title: Text('Reset password', style: TextStyle(color: c.text, fontWeight: FontWeight.w900)),
-        content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text('Enter your restaurant email. We will send a new temporary password.',
-              style: TextStyle(color: c.textMute, fontSize: 13, fontWeight: FontWeight.w600)),
-          const SizedBox(height: 12),
-          PInput(controller: ctrl, hintText: 'owner@restaurant.com', keyboardType: TextInputType.emailAddress),
-        ]),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(context), child: Text('Cancel', style: TextStyle(color: c.textMute))),
-          TextButton(onPressed: () => Navigator.pop(context, ctrl.text.trim()),
-              child: Text('Send', style: TextStyle(color: c.primary, fontWeight: FontWeight.w900))),
-        ],
-      ),
-    );
-    if (email == null || email.isEmpty) return;
-    await Api.instance.forgotPassword(email);
-    if (!mounted) return;
+    // 2-step flow (email → 6-digit code + new password); see ForgotPasswordScreen.
+    final email = await Navigator.of(context).push<String>(MaterialPageRoute(
+        builder: (_) => ForgotPasswordScreen(initialEmail: _email.text.trim())));
+    if (!mounted || email == null) return;
+    _email.text = email;
+    _password.clear();
     setState(() => _error = '');
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-      backgroundColor: c.green,
-      content: const Text('If that email is registered, a new password has been emailed.'),
+      backgroundColor: PT.c.green,
+      content: const Text('Password updated. Sign in with your new password.'),
     ));
   }
 

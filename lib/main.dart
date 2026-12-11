@@ -6,6 +6,8 @@ import 'pos/kiosk_screen.dart';
 import 'push.dart';
 import 'services/staff_store.dart';
 import 'screens/cloud_login.dart';
+import 'screens/forgot_password.dart';
+import 'pos/account_tab.dart';
 import 'screens/license_lock.dart';
 import 'screens/pin_lock.dart';
 import 'screens/pos_shell.dart';
@@ -138,6 +140,20 @@ class _RootGateState extends State<RootGate> {
       final ctrl = OnlineOrdersController()
         ..orders = [_demoOnline('preparing', 'Online'), _demoOnline('preparing', 'Kiosk'), _demoOnline('ready', 'Online'), _demoOnline('new', 'Online')];
       return Scaffold(backgroundColor: const Color(0xFF0F1419), body: SafeArea(child: OrdersBoard(ctrl: ctrl)));
+    }
+    if (preview == 'login') {
+      return CloudLoginScreen(onDone: () {});
+    }
+    if (preview == 'forgot' || preview == 'forgot2') {
+      return ForgotPasswordScreen(initialEmail: 'owner@saigonnoodle.com', startAtCode: preview == 'forgot2');
+    }
+    if (preview == 'account') {
+      return Scaffold(backgroundColor: const Color(0xFF0F1419),
+          body: SafeArea(child: Row(children: [
+            Container(width: 230, color: const Color(0xFF151B23)),
+            const Expanded(child: AccountTab(previewAccount: {
+              'id': 'acc_demo', 'name': 'Kenny Tran', 'email': 'owner@saigonnoodle.com', 'role': 'STORE_OWNER'})),
+          ])));
     }
     if (preview == 'settings') {
       return Scaffold(backgroundColor: const Color(0xFF0F1419),

@@ -108,6 +108,7 @@ class Api {
   String baseUrl = kDefaultBaseUrl;
   String token = '';
   Store? store;
+  Map<String, dynamic>? account; // {id,name,email,role} of the signed-in owner/staff
   Map<String, dynamic>? lastLicense; // cached for offline grace
   String deviceMode = 'manage'; // 'manage' (POS/board) | 'kiosk'
 
@@ -122,6 +123,7 @@ class Api {
         baseUrl = (j['baseUrl'] ?? kDefaultBaseUrl).toString();
         token = (j['token'] ?? '').toString();
         store = j['store'] != null ? Store.fromJson(Map<String, dynamic>.from(j['store'])) : null;
+        account = j['account'] is Map ? Map<String, dynamic>.from(j['account']) : null;
         lastLicense = j['lastLicense'] != null ? Map<String, dynamic>.from(j['lastLicense']) : null;
         deviceMode = (j['deviceMode'] ?? 'manage').toString();
       }
@@ -138,6 +140,7 @@ class Api {
       'baseUrl': baseUrl,
       'token': token,
       'store': store?.toJson(),
+      'account': account,
       'lastLicense': lastLicense,
       'deviceMode': deviceMode,
     }));
@@ -151,6 +154,9 @@ class Api {
 
   bool get isLoggedIn => token.isNotEmpty && store != null;
   String get storeName => store?.name ?? '';
+  String get accountName => (account?['name'] ?? '').toString();
+  String get accountEmail => (account?['email'] ?? '').toString();
+  String get accountRole => (account?['role'] ?? '').toString();
   String get storeSlug => store?.slug ?? '';
   bool get isFullService => store?.businessType == 'full_service';
 
@@ -190,18 +196,53 @@ class Api {
     }
     token = (j['token'] ?? '').toString();
     store = Store.fromJson(Map<String, dynamic>.from(j['store']));
+    account = j['account'] is Map ? Map<String, dynamic>.from(j['account']) : null;
     await _persist();
     return {'ok': true};
   }
 
-  /// Forgot password — server emails a new temp password. Generic response.
+  /// Forgot password — server emails a 6-digit reset code (15 min). Always a
+  /// generic ok response (never reveals whether the email exists).
   Future<Map<String, dynamic>> forgotPassword(String email) =>
       _post('/api/auth/forgot-password', {'email': email.trim()}, auth: false);
+
+  /// Complete the reset with the emailed code — no login needed.
+  Future<Map<String, dynamic>> resetPassword(String email, String code, String newPassword) =>
+      _post('/api/auth/reset-password',
+          {'email': email.trim(), 'code': code.trim(), 'newPassword': newPassword}, auth: false);
+
+  /// Refresh the signed-in account (name/email/role) from the server.
+  Future<Map<String, dynamic>> fetchMe() async {
+    final j = await _get('/api/auth/me');
+    if (j['ok'] == true && j['account'] is Map) {
+      account = Map<String, dynamic>.from(j['account']);
+      await _persist();
+    }
+    return j;
+  }
+
+  /// Update own name and/or email (server rejects an email already in use).
+  Future<Map<String, dynamic>> updateProfile({String? name, String? email}) async {
+    final j = await _post('/api/me/profile', {
+      if (name != null && name.trim().isNotEmpty) 'name': name.trim(),
+      if (email != null && email.trim().isNotEmpty) 'email': email.trim(),
+    });
+    if (j['ok'] == true && j['account'] is Map) {
+      account = Map<String, dynamic>.from(j['account']);
+      await _persist();
+    }
+    return j;
+  }
+
+  /// Change own password — requires the current password.
+  Future<Map<String, dynamic>> changePassword(String current, String next) =>
+      _post('/api/me/password', {'currentPassword': current, 'newPassword': next});
 
   Future<void> logout() async {
     try { await _post('/api/auth/logout', {}); } catch (_) {}
     token = '';
     store = null;
+    account = null;
     await _persist();
   }
 
