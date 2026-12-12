@@ -63,8 +63,11 @@ class OnlineOrdersController extends ChangeNotifier {
   Timer? _cfgPoll;
   http.Client? _sseClient;
   StreamSubscription? _sseSub;
-  final _player = AudioPlayer();
-  final _ting = AudioPlayer();
+  // Audio players are created on first use (chime/alert) — same behavior, but
+  // the POS shell no longer initialises the audio plugin just by opening.
+  AudioPlayer? _playerI, _tingI;
+  AudioPlayer get _player => _playerI ??= AudioPlayer();
+  AudioPlayer get _ting => _tingI ??= AudioPlayer();
   bool _chiming = false;
 
   // Kiosk Setup → auto-handling flags (kioskKitchen defaults ON — it was
@@ -100,8 +103,8 @@ class OnlineOrdersController extends ChangeNotifier {
     _cfgPoll?.cancel();
     _sseSub?.cancel();
     _sseClient?.close();
-    _player.dispose();
-    _ting.dispose();
+    _playerI?.dispose();
+    _tingI?.dispose();
     super.dispose();
   }
 
@@ -220,7 +223,7 @@ class OnlineOrdersController extends ChangeNotifier {
   void _stopChime() async {
     if (!_chiming) return;
     _chiming = false;
-    try { await _player.stop(); } catch (_) {}
+    try { await _playerI?.stop(); } catch (_) {}
   }
 
   void stopChime() => _stopChime();
