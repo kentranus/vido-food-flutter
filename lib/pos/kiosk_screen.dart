@@ -279,6 +279,7 @@ class _KioskScreenState extends State<KioskScreen> {
       ...repo.categories.where((x) => x.id != 'topping'),
     ];
     return Container(
+      width: double.infinity, // full-bleed on wide screens (chips never define the bar width)
       decoration: BoxDecoration(color: c.panel, border: Border(bottom: BorderSide(color: c.border))),
       child: SingleChildScrollView(
         scrollDirection: Axis.horizontal,
@@ -345,7 +346,7 @@ class _KioskScreenState extends State<KioskScreen> {
         ],
       )),
       Expanded(child: LayoutBuilder(builder: (context, box) {
-        final cols = box.maxWidth >= 900 ? 2 : 1; // card NGANG giống online
+        final cols = box.maxWidth >= 1400 ? 3 : box.maxWidth >= 900 ? 2 : 1; // card NGANG giống online
         final items = _visible;
         if (items.isEmpty) {
           return Center(child: Text(_search.isNotEmpty ? 'No items match "$_search"' : 'No items in this category',
