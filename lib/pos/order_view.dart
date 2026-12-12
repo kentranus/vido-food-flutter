@@ -20,7 +20,10 @@ import 'order_models.dart';
 /// modals are wired in the following steps (4b/4c).
 class OrderView extends StatefulWidget {
   final Staff staff;
-  const OrderView({super.key, required this.staff});
+  /// Web preview only (`?preview=pos&menu=slug`): load that store's public
+  /// menu without a device login. Null in the real app.
+  final String? previewSlug;
+  const OrderView({super.key, required this.staff, this.previewSlug});
   @override
   State<OrderView> createState() => _OrderViewState();
 }
@@ -32,6 +35,7 @@ class _OrderViewState extends State<OrderView> {
   String? _activeId;
   String _activeCat = 'all';
   String _search = '';
+  bool _compactShell = false; // set from build(): screen narrower than 900px
   late final MenuSyncListener _menuSync;
 
   @override
@@ -51,7 +55,7 @@ class _OrderViewState extends State<OrderView> {
 
   // Re-fetch just the menu (keeps the offline-default fallback) and repaint.
   Future<void> _reloadMenu() async {
-    await repo.load();
+    if (widget.previewSlug != null) { await repo.loadPublic(widget.previewSlug!); } else { await repo.load(); }
     if (repo.items.isEmpty) {
       repo.categories = List.of(kDefaultCategories);
       repo.items = List.of(kDefaultMenu);
@@ -65,7 +69,7 @@ class _OrderViewState extends State<OrderView> {
 
   Future<void> _load() async {
     await OrderCounter.init();
-    await repo.load();
+    if (widget.previewSlug != null) { await repo.loadPublic(widget.previewSlug!); } else { await repo.load(); }
     // Offline-first fallback: if the cloud menu is empty, seed the defaults
     // (mirrors React shipping DEFAULT_MENU then overriding from cloud).
     if (repo.items.isEmpty) {
@@ -247,11 +251,21 @@ class _OrderViewState extends State<OrderView> {
   Widget build(BuildContext context) {
     final c = PT.c;
     if (_loading) return Center(child: CircularProgressIndicator(color: c.primary));
-    return Row(children: [
-      _orderRail(c),
-      Expanded(child: _middle(c)),
-      _cart(c),
-    ]);
+    return LayoutBuilder(builder: (context, box) {
+      _compactShell = box.maxWidth < 900; // iPad portrait / iPad mini: slimmer cart (300 instead of 360)
+      final row = Row(children: [
+        _orderRail(c),
+        Expanded(child: _middle(c)),
+        _cart(c),
+      ]);
+      // POS is a tablet layout (rail 140 + cart 360). Below ~700px (phones) keep
+      // the exact same 3-pane layout but let it pan sideways instead of overflowing.
+      if (box.maxWidth < 700) {
+        return SingleChildScrollView(scrollDirection: Axis.horizontal,
+            child: SizedBox(width: 760, height: box.maxHeight, child: row));
+      }
+      return row;
+    });
   }
 
   // ----------------------------------------------------------- order rail (left)
@@ -309,7 +323,11 @@ class _OrderViewState extends State<OrderView> {
   Widget _middle(PosColors c) {
     return Column(children: [
       // order bar: type toggle + search + cash drawer
-      Container(
+      LayoutBuilder(builder: (context, box) {
+        // iPad portrait / narrow middle pane: icon-only type buttons + drawer button
+        // and a search box that can shrink, so the bar never overflows.
+        final narrow = box.maxWidth < 450; // only where the full bar cannot fit (iPad portrait, phones)
+        return Container(
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
         decoration: BoxDecoration(color: c.panel, border: Border(bottom: BorderSide(color: c.border))),
         child: Row(children: [
@@ -317,13 +335,13 @@ class _OrderViewState extends State<OrderView> {
             padding: const EdgeInsets.all(4),
             decoration: BoxDecoration(color: c.card, borderRadius: BorderRadius.circular(12)),
             child: Row(mainAxisSize: MainAxisSize.min, children: [
-              for (final t in kOrderTypes) _typeBtn(c, t),
+              for (final t in kOrderTypes) _typeBtn(c, t, compact: narrow),
             ]),
           ),
           const SizedBox(width: 10),
           Expanded(child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-            constraints: const BoxConstraints(minWidth: 240),
+            padding: EdgeInsets.symmetric(horizontal: narrow ? 10 : 16, vertical: 4),
+            constraints: narrow ? null : const BoxConstraints(minWidth: 240),
             decoration: BoxDecoration(color: c.card, borderRadius: BorderRadius.circular(999)),
             child: Row(children: [
               Icon(Icons.search, size: 14, color: c.textDim),
@@ -346,30 +364,33 @@ class _OrderViewState extends State<OrderView> {
               decoration: BoxDecoration(color: c.primaryA, borderRadius: BorderRadius.circular(999), border: Border.all(color: c.primary)),
               child: Row(mainAxisSize: MainAxisSize.min, children: [
                 Icon(Icons.inventory_2_outlined, size: 14, color: c.primary),
-                const SizedBox(width: 7),
-                Text('Open Cash Drawer', style: TextStyle(color: c.primary, fontWeight: FontWeight.w900, fontSize: 13)),
+                if (!narrow) ...[
+                  const SizedBox(width: 7),
+                  Text('Open Cash Drawer', style: TextStyle(color: c.primary, fontWeight: FontWeight.w900, fontSize: 13)),
+                ],
               ]),
             ),
           ),
         ]),
-      ),
+      );
+      }),
       // category bar (horizontal, top) + product grid — matches online order page
       _catBarH(c),
       Expanded(child: _grid(c)),
     ]);
   }
 
-  Widget _typeBtn(PosColors c, OrderType t) {
+  Widget _typeBtn(PosColors c, OrderType t, {bool compact = false}) {
     final active = _active.type == t.id;
     return GestureDetector(
       onTap: () => _updateActive(() => _active.type = t.id),
       child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+        padding: EdgeInsets.symmetric(horizontal: compact ? 10 : 16, vertical: 10),
         decoration: BoxDecoration(
           color: active ? c.cyan : Colors.transparent, borderRadius: BorderRadius.circular(10),
           boxShadow: active ? [BoxShadow(color: c.cyanD, offset: const Offset(0, 3))] : null,
         ),
-        child: Text('${t.icon} ${t.label}', style: TextStyle(fontWeight: FontWeight.w900, fontSize: 14, color: active ? c.bg : c.textMute)),
+        child: Text(compact ? t.icon : '${t.icon} ${t.label}', style: TextStyle(fontWeight: FontWeight.w900, fontSize: 14, color: active ? c.bg : c.textMute)),
       ),
     );
   }
@@ -455,7 +476,9 @@ class _OrderViewState extends State<OrderView> {
                       style: TextStyle(fontWeight: FontWeight.w900, fontSize: 14, height: 1.25, color: c.text)),
                   const SizedBox(height: 8),
                   Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-                    Text(money(p.price), style: TextStyle(fontSize: 15, fontWeight: FontWeight.w900, color: c.text)),
+                    Flexible(child: FittedBox(fit: BoxFit.scaleDown, alignment: Alignment.centerLeft,
+                        child: Text(money(p.price), style: TextStyle(fontSize: 15, fontWeight: FontWeight.w900, color: c.text)))),
+                    const SizedBox(width: 6),
                     Container(
                       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
                       decoration: BoxDecoration(color: c.primary, borderRadius: BorderRadius.circular(10),
@@ -509,7 +532,7 @@ class _OrderViewState extends State<OrderView> {
     final o = _active;
     final t = o.totals;
     return Container(
-      width: 360,
+      width: _compactShell ? 300 : 360,
       decoration: BoxDecoration(color: c.panel, border: Border(left: BorderSide(color: c.border))),
       child: Column(children: [
         Container(
@@ -524,7 +547,8 @@ class _OrderViewState extends State<OrderView> {
             ? Center(child: Text('No items yet.\nTap a drink to add it.', textAlign: TextAlign.center,
                 style: TextStyle(color: c.textDim, fontSize: 13, fontWeight: FontWeight.w700)))
             : ListView(padding: const EdgeInsets.all(10), children: [for (final l in o.items) _cartItem(c, l)])),
-        _cartFoot(c, o, t),
+        // footer keeps its natural height; on very short screens it scrolls instead of overflowing
+        Flexible(child: SingleChildScrollView(child: _cartFoot(c, o, t))),
       ]),
     );
   }

@@ -21,7 +21,8 @@ class PosShell extends StatefulWidget {
   final VoidCallback onLogout;
   final VoidCallback onUnlink;
   final VoidCallback onEnterKiosk;
-  const PosShell({super.key, required this.staff, required this.onLogout, required this.onUnlink, required this.onEnterKiosk});
+  final String? previewSlug; // web preview only — see OrderView.previewSlug
+  const PosShell({super.key, required this.staff, required this.onLogout, required this.onUnlink, required this.onEnterKiosk, this.previewSlug});
   @override
   State<PosShell> createState() => _PosShellState();
 }
@@ -119,19 +120,23 @@ class _PosShellState extends State<PosShell> {
 
   // ----------------------------------------------------------------- top bar
   Widget _topBar(PosColors c) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
+    return LayoutBuilder(builder: (context, box) {
+      // phones / narrow windows: icon-only pills, store name truncates — same
+      // controls, nothing overflows.
+      final narrow = box.maxWidth < 700;
+      return Container(
+      padding: EdgeInsets.symmetric(horizontal: narrow ? 12 : 20, vertical: 12),
       decoration: BoxDecoration(color: c.panel, border: Border(bottom: BorderSide(color: c.border))),
       child: Row(children: [
         // brand
         const BrandMark(size: 46, radius: 12),
         const SizedBox(width: 12),
-        Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
-          Text(Api.instance.storeName.isEmpty ? 'Vido Food' : Api.instance.storeName,
+        Flexible(child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
+          Text(Api.instance.storeName.isEmpty ? 'Vido Food' : Api.instance.storeName, maxLines: 1, overflow: TextOverflow.ellipsis,
               style: TextStyle(fontSize: 20, fontWeight: FontWeight.w900, color: c.text)),
           Text('', style: TextStyle(fontSize: 11, color: c.textMute, fontWeight: FontWeight.w700)),
-        ]),
-        const Spacer(),
+        ])),
+        if (!narrow) const Spacer() else const SizedBox(width: 8),
         // Menu button (brand gradient)
         GestureDetector(
           onTap: () => setState(() { _menuOpen = !_menuOpen; _userMenuOpen = false; }),
@@ -143,8 +148,10 @@ class _PosShellState extends State<PosShell> {
             ),
             child: Row(mainAxisSize: MainAxisSize.min, children: [
               Icon(Icons.menu, size: 18, color: c.bg),
-              const SizedBox(width: 8),
-              Text('Menu', style: TextStyle(color: c.bg, fontWeight: FontWeight.w900, fontSize: 14)),
+              if (!narrow) ...[
+                const SizedBox(width: 8),
+                Text('Menu', style: TextStyle(color: c.bg, fontWeight: FontWeight.w900, fontSize: 14)),
+              ],
               const SizedBox(width: 8),
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
@@ -154,15 +161,17 @@ class _PosShellState extends State<PosShell> {
             ]),
           ),
         ),
-        const Spacer(),
+        if (!narrow) const Spacer() else const SizedBox(width: 8),
         // payment pill (terminal status — wired with the PAX screen later)
         Container(
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
           decoration: BoxDecoration(color: c.redA, borderRadius: BorderRadius.circular(999)),
           child: Row(mainAxisSize: MainAxisSize.min, children: [
             Icon(Icons.wifi_off, size: 12, color: c.red),
-            const SizedBox(width: 5),
-            Text('Payment Offline', style: TextStyle(color: c.red, fontWeight: FontWeight.w800, fontSize: 12)),
+            if (!narrow) ...[
+              const SizedBox(width: 5),
+              Text('Payment Offline', style: TextStyle(color: c.red, fontWeight: FontWeight.w800, fontSize: 12)),
+            ],
           ]),
         ),
         const SizedBox(width: 8),
@@ -197,17 +206,20 @@ class _PosShellState extends State<PosShell> {
             decoration: BoxDecoration(color: c.card, borderRadius: BorderRadius.circular(999), border: Border.all(color: c.border)),
             child: Row(mainAxisSize: MainAxisSize.min, children: [
               _avatar(c, widget.staff, 30),
-              const SizedBox(width: 9),
-              Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
-                Text(widget.staff.name, style: TextStyle(fontSize: 13, fontWeight: FontWeight.w900, color: c.text)),
-                Text(widget.staff.role, style: TextStyle(fontSize: 10, fontWeight: FontWeight.w800,
-                    color: widget.staff.isManager ? c.primary : c.textMute)),
-              ]),
+              if (!narrow) ...[
+                const SizedBox(width: 9),
+                Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
+                  Text(widget.staff.name, style: TextStyle(fontSize: 13, fontWeight: FontWeight.w900, color: c.text)),
+                  Text(widget.staff.role, style: TextStyle(fontSize: 10, fontWeight: FontWeight.w800,
+                      color: widget.staff.isManager ? c.primary : c.textMute)),
+                ]),
+              ],
             ]),
           ),
         ),
       ]),
     );
+    });
   }
 
   Widget _circleBtn(PosColors c, IconData icon, VoidCallback onTap) => GestureDetector(
@@ -417,6 +429,37 @@ class _PosShellState extends State<PosShell> {
     );
   }
 
+  // Menu › Kiosk Mode: same switch as Settings › Device Mode (confirm → onEnterKiosk).
+  Widget _kioskModeView(PosColors c) {
+    return Center(child: Container(
+      width: 460, padding: const EdgeInsets.all(28),
+      decoration: BoxDecoration(color: c.panel, borderRadius: BorderRadius.circular(16), border: Border.all(color: c.border)),
+      child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        Icon(Icons.desktop_windows, size: 44, color: c.primary),
+        const SizedBox(height: 12),
+        Text('Kiosk Mode', textAlign: TextAlign.center, style: TextStyle(fontSize: 22, fontWeight: FontWeight.w900, color: c.text)),
+        const SizedBox(height: 8),
+        Text('Turn this tablet into a customer self-order kiosk. Customers pick items, pay on the card terminal, and the ticket goes straight to the counter.',
+            textAlign: TextAlign.center, style: TextStyle(fontSize: 13, height: 1.5, fontWeight: FontWeight.w600, color: c.textMute)),
+        const SizedBox(height: 18),
+        PButton(const Text('Switch to Kiosk mode'), expand: true, size: PBtnSize.lg, onPressed: () async {
+          final ok = await showDialog<bool>(context: context, builder: (ctx) => AlertDialog(
+            backgroundColor: c.panel,
+            content: Text('Switch to Kiosk mode? Customers will self-order.', style: TextStyle(color: c.text)),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(ctx, false), child: Text('Cancel', style: TextStyle(color: c.textMute))),
+              TextButton(onPressed: () => Navigator.pop(ctx, true), child: Text('Switch', style: TextStyle(color: c.primary, fontWeight: FontWeight.w900))),
+            ],
+          ));
+          if (ok == true) widget.onEnterKiosk();
+        }),
+        const SizedBox(height: 12),
+        Text('To return to POS: tap the top-left corner of the kiosk menu 5 times within 3 seconds, then enter a manager PIN.',
+            textAlign: TextAlign.center, style: TextStyle(fontSize: 12, height: 1.5, fontWeight: FontWeight.w600, color: c.textDim)),
+      ]),
+    ));
+  }
+
   Widget _pBtn(PosColors c, String label, Color fg, Color bg, VoidCallback onTap, {bool filled = false}) => GestureDetector(
         onTap: onTap,
         child: Container(padding: const EdgeInsets.symmetric(vertical: 10), alignment: Alignment.center,
@@ -428,7 +471,7 @@ class _PosShellState extends State<PosShell> {
   // ----------------------------------------------------------------- content
   Widget _content(PosColors c) {
     // Faithfully-rebuilt views render for real; the rest show a placeholder.
-    if (_view == 'sell') return OrderView(staff: widget.staff);
+    if (_view == 'sell') return OrderView(staff: widget.staff, previewSlug: widget.previewSlug);
     if (_view == 'board') return OrdersBoard(ctrl: ctrl);
     if (_view == 'reports') return const ReportsScreen();
     if (_view == 'orders') return const HistoryScreen();
@@ -436,6 +479,7 @@ class _PosShellState extends State<PosShell> {
     if (_view == 'settings') {
       return SettingsScreen(key: ValueKey(_settingsTab), initialTab: _settingsTab, onEnterKiosk: widget.onEnterKiosk);
     }
+    if (_view == 'kiosk') return _kioskModeView(c); // was a placeholder — now the real switch
     // Each remaining view is rebuilt in a later step. Until then, a dark
     // placeholder keeps the shell consistent and shows what's coming.
     final label = {

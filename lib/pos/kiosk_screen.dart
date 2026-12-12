@@ -334,14 +334,16 @@ class _KioskScreenState extends State<KioskScreen> {
         children: [
           Row(mainAxisSize: MainAxisSize.min, children: [
             const BrandMark(size: 44, radius: 12), const SizedBox(width: 12),
-            Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
+            Flexible(child: Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
               Text('Order Now', style: TextStyle(fontSize: 24, fontWeight: FontWeight.w900, color: c.text)),
-              Text('Tap an item to customize, then pay at the kiosk.', style: TextStyle(fontSize: 12.5, color: c.textMute, fontWeight: FontWeight.w600)),
-            ]),
+              Text('Tap an item to customize, then pay at the kiosk.', maxLines: 1, overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 12.5, color: c.textMute, fontWeight: FontWeight.w600)),
+            ])),
           ]),
           Row(mainAxisSize: MainAxisSize.min, children: [
             _typeSeg(c), const SizedBox(width: 12),
-            SizedBox(width: 220, child: PInput(hintText: '🔍  Search menu', onChanged: (v) => setState(() => _search = v))),
+            // 220 wide, but gives way on narrow screens (phones) instead of overflowing
+            Flexible(child: SizedBox(width: 220, child: PInput(hintText: '🔍  Search menu', onChanged: (v) => setState(() => _search = v)))),
           ]),
         ],
       )),

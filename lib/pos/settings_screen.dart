@@ -991,7 +991,7 @@ class _DeviceTab extends StatelessWidget {
     final c = PT.c;
     return ListView(padding: const EdgeInsets.all(24), children: [
       _h(c, 'Device Mode'),
-      Text('Run this tablet as a full POS or a customer self-order Kiosk. Switching to Kiosk locks the customer screen; long-press the store name in kiosk to return.',
+      Text('Run this tablet as a full POS or a customer self-order Kiosk. Switching to Kiosk locks the customer screen; to return, tap the top-left corner of the kiosk menu 5 times within 3 seconds and enter a manager PIN.',
           style: TextStyle(color: c.textMute, fontWeight: FontWeight.w600, fontSize: 13, height: 1.5)),
       const SizedBox(height: 16),
       PButton(const Text('Switch to Kiosk mode'), expand: true, onPressed: () async {

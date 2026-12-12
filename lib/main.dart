@@ -124,10 +124,11 @@ class _RootGateState extends State<RootGate> {
     if (preview == 'license') {
       return LicenseLockScreen(reason: 'expired', onRecheck: () async {}, onSwitch: () {});
     }
-    if (preview == 'shell') {
-      return PosShell(
-        staff: Staff(id: 's1', name: 'Manager', role: 'manager', pin: '1234'),
-        onLogout: () {}, onUnlink: () {}, onEnterKiosk: () {});
+    if (preview == 'shell' || preview == 'pos') {
+      // ?preview=pos&menu=<slug> → POS on that store's public menu (no login);
+      // Menu › Settings › "Enter Kiosk Mode" swaps to the kiosk preview and the
+      // kiosk's manager exit swaps back — demo of the POS ⇄ Kiosk switch on web.
+      return _PreviewModeHost(menu: Uri.base.queryParameters['menu']);
     }
     if (preview == 'takeover') {
       final ctrl = OnlineOrdersController();
@@ -188,3 +189,21 @@ class _RootGateState extends State<RootGate> {
   }
 }
 
+/// Web-preview host: POS shell ⇄ Kiosk on the same (public) menu, no login.
+class _PreviewModeHost extends StatefulWidget {
+  final String? menu;
+  const _PreviewModeHost({this.menu});
+  @override
+  State<_PreviewModeHost> createState() => _PreviewModeHostState();
+}
+
+class _PreviewModeHostState extends State<_PreviewModeHost> {
+  bool _kiosk = false;
+  @override
+  Widget build(BuildContext context) => _kiosk
+      ? KioskScreen(onExit: () => setState(() => _kiosk = false), previewSlug: widget.menu)
+      : PosShell(
+          staff: Staff(id: 's1', name: 'Manager', role: 'manager', pin: '1234'),
+          onLogout: () {}, onUnlink: () {}, previewSlug: widget.menu,
+          onEnterKiosk: () => setState(() => _kiosk = true));
+}
