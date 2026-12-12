@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import '../api.dart';
 import '../menu.dart' hide CartLine;
@@ -7,61 +8,99 @@ import '../screens/pin_lock.dart';
 import '../ui/pos_theme.dart';
 import '../ui/pos_widgets.dart';
 import 'default_menu.dart';
+import 'kiosk_item_sheet.dart';
 import 'kiosk_setup.dart';
 import 'order_models.dart';
-import 'order_view.dart' show CustomizeSheet;
 
-/// Kiosk — faithful port of React KioskOrderView. Customer self-order, large
-/// tiles, portrait + landscape layouts, tip + PAX card payment, "Order received"
-/// screen. Hidden admin: tap top-left 5× → Manager PIN → exit kiosk.
-/// Paid kiosk orders post to the cloud (source Kiosk) → appear on the POS board
-/// (auto-accepted + auto-printed there).
+/// Kiosk — customer self-order, large tiles, portrait + landscape layouts, tip +
+/// PAX card payment, "Order received" screen. Hidden admin: tap top-left 5× →
+/// Manager PIN → Kiosk Settings → Exit Kiosk Mode.
+/// 2026-12: item sheet now follows the menu's modifier groups exactly like the
+/// online order page (`KioskItemSheet`), + Dine in/To go, search, Popular,
+/// idle reset, server-side cart check before charging. Paid kiosk orders post
+/// to the cloud (source Kiosk) → POS board (auto-accepted + auto-printed).
 class KioskScreen extends StatefulWidget {
   final VoidCallback onExit;
-  const KioskScreen({super.key, required this.onExit});
+  /// Web preview / QA only: load this store's PUBLIC menu (no login) and skip
+  /// card payment. Never set in the real app.
+  final String? previewSlug;
+  const KioskScreen({super.key, required this.onExit, this.previewSlug});
   @override
   State<KioskScreen> createState() => _KioskScreenState();
 }
 
 class _KioskScreenState extends State<KioskScreen> {
+  static const _idleAfter = Duration(seconds: 90);
+  static const _doneAfter = Duration(seconds: 20);
+  static const _stillThere = 20; // seconds the "Still there?" prompt waits
+
   final repo = MenuRepo();
   bool _loading = true;
-  late Order _order;
+  int _number = 0;
+  final List<KioskLine> _lines = [];
+  String _orderType = 'togo'; // 'dinein' | 'togo'
   String _activeCat = 'all';
-  Order? _done;
+  String _search = '';
+  bool _done = false;
+  int? _doneNumber;
   int _tapCount = 0;
   DateTime _tapAt = DateTime.fromMillisecondsSinceEpoch(0);
   late final MenuSyncListener _menuSync;
+  Timer? _idle, _doneTimer;
+  bool _asking = false;
+
+  bool get _preview => widget.previewSlug != null;
 
   @override
   void initState() {
     super.initState();
     _load();
-    // Live sync: refresh the kiosk menu the moment it changes anywhere.
     _menuSync = MenuSyncListener(_reloadMenu)..start();
   }
 
   @override
   void dispose() {
     _menuSync.stop();
+    _idle?.cancel(); _doneTimer?.cancel();
     super.dispose();
+  }
+
+  Future<void> _loadRepo() async {
+    if (_preview) { await repo.loadPublic(widget.previewSlug!); } else { await repo.load(); }
+    if (repo.items.isEmpty) { repo.categories = List.of(kDefaultCategories); repo.items = List.of(kDefaultMenu); }
+    if (repo.taxRate > 0) ShopConfig.tax = repo.taxRate;
   }
 
   Future<void> _load() async {
     await OrderCounter.init();
-    await repo.load();
-    if (repo.items.isEmpty) { repo.categories = List.of(kDefaultCategories); repo.items = List.of(kDefaultMenu); }
-    if (repo.taxRate > 0) ShopConfig.tax = repo.taxRate;
+    await _loadRepo();
     if (!mounted) return;
-    setState(() { _order = emptyOrder()..type = 'togo'; _loading = false; });
+    setState(() { _number = OrderCounter.next(); _loading = false; });
+    _touch();
   }
 
   // Live menu reload (keeps offline-default fallback) — repaints in place.
   Future<void> _reloadMenu() async {
-    await repo.load();
-    if (repo.items.isEmpty) { repo.categories = List.of(kDefaultCategories); repo.items = List.of(kDefaultMenu); }
-    if (repo.taxRate > 0) ShopConfig.tax = repo.taxRate;
+    await _loadRepo();
     if (mounted) setState(() {});
+  }
+
+  // ---- idle handling (kiosk left mid-order) ----
+  void _touch() {
+    _idle?.cancel();
+    _idle = Timer(_idleAfter, _onIdle);
+  }
+
+  Future<void> _onIdle() async {
+    if (!mounted || _asking) return;
+    if (_done) { _reset(); return; }
+    if (_lines.isEmpty) { setState(() { _activeCat = 'all'; _search = ''; }); _touch(); return; }
+    _asking = true;
+    final keep = await showDialog<bool>(context: context, barrierDismissible: false, barrierColor: PT.c.overlay,
+        builder: (_) => _StillThere(seconds: _stillThere));
+    _asking = false;
+    if (!mounted) return;
+    if (keep == true) { _touch(); } else { _reset(); }
   }
 
   void _secretTap() {
@@ -76,67 +115,169 @@ class _KioskScreenState extends State<KioskScreen> {
       builder: (_) => PinLockScreen(title: 'Manager access', subtitle: 'Enter Manager PIN to open kiosk settings',
         managerOnly: true, onUnlock: (_) => Navigator.of(context).pop(true), onCancel: () => Navigator.of(context).pop(false))));
     if (ok == true && mounted) {
-      // PIN now opens the full Kiosk Settings (kiosk PAX terminal, auto-handling,
-      // hub pairing). It pops `true` when the manager taps Exit Kiosk Mode —
-      // same exit path as the old confirm dialog.
+      // PIN opens the full Kiosk Settings; it pops `true` on Exit Kiosk Mode.
       final exit = await Navigator.of(context).push<bool>(MaterialPageRoute(
           fullscreenDialog: true, builder: (_) => const KioskSettingsScreen()));
       if (exit == true) widget.onExit();
     }
   }
 
-  List<MenuItem> get _visible => repo.items.where((m) =>
-      m.category != 'topping' && m.sellable && (_activeCat == 'all' || m.category == _activeCat)).toList();
+  // ---- menu ----
+  bool get _hasPopular => repo.items.any((m) => m.popular && m.sellable);
+
+  List<MenuItem> get _visible {
+    final q = _search.trim().toLowerCase();
+    return repo.items.where((m) {
+      if (m.category == 'topping') return false;
+      if (q.isNotEmpty) return m.name.toLowerCase().contains(q) || m.description.toLowerCase().contains(q);
+      if (_activeCat == 'popular') return m.popular;
+      return _activeCat == 'all' || m.category == _activeCat;
+    }).toList();
+  }
+
+  /// Latest menu state of a cart line (item or any chosen option may have been 86'd since).
+  bool _sellable(KioskLine l) {
+    final it = repo.items.where((m) => m.id == l.item.id).firstOrNull;
+    if (it == null || !it.sellable) return false;
+    for (final c in l.choices) {
+      final o = repo.groups[c.groupId]?.options.where((x) => x.id == c.optionId).firstOrNull;
+      if (o != null && !o.sellable) return false;
+    }
+    return true;
+  }
 
   Future<void> _select(MenuItem p) async {
-    if (p.category == 'snack' || p.category == 'topping') {
-      setState(() => _order.items.add(CartLine(id: 'L${DateTime.now().microsecondsSinceEpoch}',
-          productId: p.id, name: p.name, emoji: p.icon, category: p.category, basePrice: p.price)));
+    final groups = repo.groupsFor(p);
+    if (groups.isEmpty) {
+      // No options → straight into the cart (merge with an identical line).
+      final line = KioskLine(id: 'K${DateTime.now().microsecondsSinceEpoch}', item: p);
+      final same = _lines.where((l) => l.sameAs(line)).firstOrNull;
+      setState(() { if (same != null) { same.qty++; } else { _lines.add(line); } });
       return;
     }
-    final toppings = repo.items.where((m) => m.category == 'topping' && m.sellable).map((m) => Topping(m.id, m.name, m.price)).toList();
-    final line = await showDialog<CartLine>(context: context, barrierColor: PT.c.overlay, builder: (_) => CustomizeSheet(product: p, toppings: toppings));
-    if (line != null) setState(() => _order.items.add(line));
+    final line = await showDialog<KioskLine>(context: context, barrierColor: PT.c.overlay,
+        builder: (_) => KioskItemSheet(item: p, groups: groups));
+    if (line == null || !mounted) return;
+    final same = _lines.where((l) => l.sameAs(line)).firstOrNull;
+    setState(() { if (same != null) { same.qty += line.qty; } else { _lines.add(line); } });
+    _touch();
   }
 
-  void _qty(CartLine l, int q) => setState(() { if (q <= 0) { _order.items.removeWhere((x) => x.id == l.id); } else { l.qty = q; } });
+  Future<void> _edit(KioskLine l) async {
+    final groups = repo.groupsFor(l.item);
+    if (groups.isEmpty) return;
+    final updated = await showDialog<KioskLine>(context: context, barrierColor: PT.c.overlay,
+        builder: (_) => KioskItemSheet(item: l.item, groups: groups, initial: l));
+    if (updated == null || !mounted) return;
+    setState(() { final i = _lines.indexWhere((x) => x.id == l.id); if (i >= 0) _lines[i] = updated; });
+    _touch();
+  }
+
+  void _qty(KioskLine l, int q) => setState(() { if (q <= 0) { _lines.removeWhere((x) => x.id == l.id); } else { l.qty = q; } });
+
+  ({double sub, double tax, double total}) get _totals {
+    final sub = _lines.fold(0.0, (s, l) => s + l.lineTotal);
+    final tax = double.parse((sub * ShopConfig.tax).toStringAsFixed(2));
+    return (sub: sub, tax: tax, total: sub + tax);
+  }
+
+  List<Map<String, dynamic>> get _apiLines => _lines.map((l) => l.toApi()).toList();
+
+  /// Server-side cart check (same quote the online page uses) BEFORE the card
+  /// is charged: catches items/options 86'd seconds ago on another device.
+  /// Falls back to the local check when the store has no public endpoint.
+  Future<String?> _serverCheck() async {
+    await _reloadMenu();
+    final stale = _lines.where((l) => !_sellable(l)).toList();
+    if (stale.isNotEmpty) return '${stale.map((l) => '"${l.item.name}"').join(', ')} is sold out — please remove it.';
+    final slug = _preview ? widget.previewSlug! : Api.instance.storeSlug;
+    if (slug.isEmpty) return null;
+    final r = await Api.instance.quotePublicCart(slug, _apiLines);
+    if (r['ok'] == true || r['status'] == 404 || r['status'] == 0) return null;
+    return (r['error'] ?? 'Could not verify your order').toString();
+  }
 
   Future<void> _pay() async {
-    final res = await showDialog<Map<String, dynamic>>(context: context, barrierColor: PT.c.overlay,
-        builder: (_) => _KioskPayment(order: _order));
-    if (res == null || !mounted) return;
-    final tip = (res['tip'] ?? 0.0) as double;
-    // Post to cloud (source Kiosk) → POS board auto-accepts + prints.
-    Api.instance.createKioskOrder(orderToApi(_order, paymentMethod: 'card', tip: tip)
-      ..['customer'] = 'Walk-in'..['customerName'] = 'Walk-in');
-    setState(() => _done = _order);
+    _touch();
+    final problem = await _serverCheck();
+    if (!mounted) return;
+    if (problem != null) {
+      await showDialog(context: context, builder: (dctx) => AlertDialog(
+          backgroundColor: PT.c.panel,
+          title: Text('Please check your order', style: TextStyle(color: PT.c.text)),
+          content: Text(problem, style: TextStyle(color: PT.c.textMute)),
+          actions: [TextButton(onPressed: () => Navigator.pop(dctx), child: const Text('OK'))]));
+      if (mounted) setState(() {});
+      return;
+    }
+    double tip = 0;
+    Map<String, dynamic> pay = {'method': 'card'};
+    if (_preview) {
+      tip = 0;
+    } else {
+      final res = await showDialog<Map<String, dynamic>>(context: context, barrierColor: PT.c.overlay,
+          builder: (_) => _KioskPayment(number: _number, total: _totals.total));
+      if (res == null || !mounted) return;
+      tip = (res['tip'] ?? 0.0) as double;
+      pay = res;
+    }
+    final t = _totals;
+    final body = <String, dynamic>{
+      'number': _number, 'type': _orderType, 'orderType': _orderType == 'dinein' ? 'DINE_IN' : 'TAKEOUT',
+      'customer': 'Walk-in', 'customerName': 'Walk-in', 'note': '',
+      'subtotal': t.sub, 'tax': t.tax, 'tip': tip, 'total': t.total + tip,
+      'paymentMethod': 'card', 'cardLast4': pay['cardLast4'] ?? '', 'cardType': pay['cardType'] ?? '', 'authCode': pay['authCode'] ?? '',
+      'items': _apiLines,
+    };
+    if (!_preview) {
+      // Card is already charged: post, retry once, never lose the ticket silently.
+      var r = await Api.instance.createKioskOrder(body);
+      if (r['ok'] != true) r = await Api.instance.createKioskOrder(body);
+      if (r['ok'] != true) debugPrint('kiosk order post failed: ${r['error']}');
+    }
+    if (!mounted) return;
+    setState(() { _done = true; _doneNumber = _number; });
+    _doneTimer?.cancel();
+    _doneTimer = Timer(_doneAfter, () { if (mounted && _done) _reset(); });
   }
 
-  void _reset() => setState(() { _order = emptyOrder()..type = 'togo'; _activeCat = 'all'; _done = null; });
+  void _reset() {
+    _doneTimer?.cancel();
+    setState(() { _lines.clear(); _orderType = 'togo'; _activeCat = 'all'; _search = ''; _done = false; _number = OrderCounter.next(); });
+    _touch();
+  }
 
   @override
   Widget build(BuildContext context) {
     final c = PT.c;
     if (_loading) return Scaffold(backgroundColor: c.bg, body: Center(child: CircularProgressIndicator(color: c.primary)));
-    if (_done != null) return _doneScreen(c);
+    if (_done) return _doneScreen(c);
     final portrait = MediaQuery.of(context).size.height >= MediaQuery.of(context).size.width;
     // Category bar is a HORIZONTAL top bar in BOTH orientations (like the online
     // order page). Cart stays at the bottom (portrait) or right (landscape).
-    return Scaffold(backgroundColor: c.bg, body: SafeArea(child: Stack(children: [
-      Column(children: [
-        _catBar(c),
-        Expanded(child: portrait
-            ? Column(children: [Expanded(child: _menuArea(c)), _cart(c, portrait)])
-            : Row(children: [Expanded(child: _menuArea(c)), _cart(c, portrait)])),
-      ]),
-      // hidden admin hotspot (top-left)
-      Positioned(top: 0, left: 0, child: GestureDetector(behavior: HitTestBehavior.opaque, onTap: _secretTap,
-          child: const SizedBox(width: 64, height: 64))),
-    ])));
+    return Listener(
+      behavior: HitTestBehavior.translucent,
+      onPointerDown: (_) => _touch(),
+      child: Scaffold(backgroundColor: c.bg, body: SafeArea(child: Stack(children: [
+        Column(children: [
+          _catBar(c),
+          Expanded(child: portrait
+              ? Column(children: [Expanded(child: _menuArea(c)), _cart(c, portrait)])
+              : Row(children: [Expanded(child: _menuArea(c)), _cart(c, portrait)])),
+        ]),
+        // hidden admin hotspot (top-left)
+        Positioned(top: 0, left: 0, child: GestureDetector(behavior: HitTestBehavior.opaque, onTap: _secretTap,
+            child: const SizedBox(width: 64, height: 64))),
+      ]))),
+    );
   }
 
   Widget _catBar(PosColors c) {
-    final cats = [const MenuCategory('all', 'All', '🍱'), ...repo.categories.where((x) => x.id != 'topping')];
+    final cats = [
+      const MenuCategory('all', 'All', '🍱'),
+      if (_hasPopular) const MenuCategory('popular', 'Popular', '⭐'),
+      ...repo.categories.where((x) => x.id != 'topping'),
+    ];
     return Container(
       decoration: BoxDecoration(color: c.panel, border: Border(bottom: BorderSide(color: c.border))),
       child: SingleChildScrollView(
@@ -148,9 +289,9 @@ class _KioskScreenState extends State<KioskScreen> {
   }
 
   Widget _catBtn(PosColors c, MenuCategory cat) {
-    final active = _activeCat == cat.id;
+    final active = _search.isEmpty && _activeCat == cat.id;
     return GestureDetector(
-      onTap: () => setState(() => _activeCat = cat.id),
+      onTap: () => setState(() { _activeCat = cat.id; _search = ''; }),
       child: Container(
         margin: const EdgeInsets.only(right: 10),
         padding: const EdgeInsets.symmetric(vertical: 11, horizontal: 18),
@@ -163,38 +304,73 @@ class _KioskScreenState extends State<KioskScreen> {
     );
   }
 
+  Widget _typeSeg(PosColors c) {
+    Widget b(String id, String label, IconData icon) {
+      final on = _orderType == id;
+      return GestureDetector(
+        onTap: () => setState(() => _orderType = id),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+          decoration: BoxDecoration(color: on ? c.primary : Colors.transparent, borderRadius: BorderRadius.circular(999)),
+          child: Row(mainAxisSize: MainAxisSize.min, children: [
+            Icon(icon, size: 16, color: on ? c.bg : c.textMute), const SizedBox(width: 6),
+            Text(label, style: TextStyle(fontSize: 14, fontWeight: FontWeight.w800, color: on ? c.bg : c.textMute)),
+          ]),
+        ),
+      );
+    }
+    return Container(
+      padding: const EdgeInsets.all(4),
+      decoration: BoxDecoration(color: c.card, borderRadius: BorderRadius.circular(999), border: Border.all(color: c.border)),
+      child: Row(mainAxisSize: MainAxisSize.min, children: [b('dinein', 'Dine in', Icons.restaurant), b('togo', 'To go', Icons.shopping_bag_outlined)]),
+    );
+  }
+
   Widget _menuArea(PosColors c) {
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-      Padding(padding: const EdgeInsets.fromLTRB(20, 18, 20, 10), child: Row(children: [
-        Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text('Order Now', style: TextStyle(fontSize: 26, fontWeight: FontWeight.w900, color: c.text)),
-          Text('Choose items, customize, add tip, then pay now.', style: TextStyle(fontSize: 13, color: c.textMute, fontWeight: FontWeight.w600)),
-        ])),
-        const BrandMark(size: 52, radius: 14),
-      ])),
+      Padding(padding: const EdgeInsets.fromLTRB(20, 16, 20, 8), child: Wrap(
+        crossAxisAlignment: WrapCrossAlignment.center, alignment: WrapAlignment.spaceBetween, runSpacing: 10, spacing: 12,
+        children: [
+          Row(mainAxisSize: MainAxisSize.min, children: [
+            const BrandMark(size: 44, radius: 12), const SizedBox(width: 12),
+            Column(crossAxisAlignment: CrossAxisAlignment.start, mainAxisSize: MainAxisSize.min, children: [
+              Text('Order Now', style: TextStyle(fontSize: 24, fontWeight: FontWeight.w900, color: c.text)),
+              Text('Tap an item to customize, then pay at the kiosk.', style: TextStyle(fontSize: 12.5, color: c.textMute, fontWeight: FontWeight.w600)),
+            ]),
+          ]),
+          Row(mainAxisSize: MainAxisSize.min, children: [
+            _typeSeg(c), const SizedBox(width: 12),
+            SizedBox(width: 220, child: PInput(hintText: '🔍  Search menu', onChanged: (v) => setState(() => _search = v))),
+          ]),
+        ],
+      )),
       Expanded(child: LayoutBuilder(builder: (context, box) {
         final cols = box.maxWidth >= 900 ? 2 : 1; // card NGANG giống online
+        final items = _visible;
+        if (items.isEmpty) {
+          return Center(child: Text(_search.isNotEmpty ? 'No items match "$_search"' : 'No items in this category',
+              style: TextStyle(color: c.textDim, fontWeight: FontWeight.w700)));
+        }
         return GridView.builder(
           padding: const EdgeInsets.all(16),
           gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
               crossAxisCount: cols, crossAxisSpacing: 14, mainAxisSpacing: 14, mainAxisExtent: 132),
-          itemCount: _visible.length,
-          itemBuilder: (_, i) => _tile(c, _visible[i]),
+          itemCount: items.length,
+          itemBuilder: (_, i) => _tile(c, items[i]),
         );
       })),
     ]);
   }
 
   // Card NGANG giống trang order online: info trái, ẢNH VUÔNG phải chạm 3 cạnh,
-  // bấm card → mở customize (Add nằm trong đó), KHÔNG nút +Add trên card.
+  // bấm card → mở item sheet (món không có option → vào giỏ ngay).
   Widget _tile(PosColors c, MenuItem p) {
-    final inCart = _order.items.any((i) => i.productId == p.id);
+    final inCart = _lines.any((l) => l.item.id == p.id);
     final sold = !p.sellable;
     Widget photo() {
       final fallback = Container(
           decoration: BoxDecoration(gradient: gradientFor(p.name)),
           alignment: Alignment.center, child: Text(p.icon, style: const TextStyle(fontSize: 42)));
-      // real photo, else shared VIDO default placeholder (gradient only if offline)
       final url = p.imageUrl.isNotEmpty ? p.imageUrl : kDefaultItemImage;
       return AspectRatio(aspectRatio: 1,
           child: Image.network(url, fit: BoxFit.cover, errorBuilder: (ctx, e, st) => fallback));
@@ -222,7 +398,7 @@ class _KioskScreenState extends State<KioskScreen> {
               Text(sold ? 'Sold out' : money(p.price),
                   style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w600, color: sold ? const Color(0xFFDC2626) : const Color(0xFF14181F))),
             ]))),
-          photo(), // ảnh vuông sát phải, góc phải bo theo card (clip), cạnh trái thẳng
+          photo(),
         ]),
       )),
     );
@@ -233,40 +409,66 @@ class _KioskScreenState extends State<KioskScreen> {
       child: Text(t, style: TextStyle(color: fg, fontSize: 10, fontWeight: FontWeight.w900)));
 
   Widget _cart(PosColors c, bool portrait) {
-    final t = _order.totals;
+    final t = _totals;
+    final count = _lines.fold(0, (s, l) => s + l.qty);
+    final stale = _lines.any((l) => !_sellable(l));
     return Container(
-      width: portrait ? null : 340,
-      height: portrait ? 280 : null,
+      width: portrait ? null : 360,
+      height: portrait ? 300 : null,
       decoration: BoxDecoration(color: c.panel, border: Border(
           left: portrait ? BorderSide.none : BorderSide(color: c.border),
           top: portrait ? BorderSide(color: c.border) : BorderSide.none)),
       child: Column(children: [
-        Padding(padding: const EdgeInsets.fromLTRB(16, 14, 16, 8),
-            child: Align(alignment: Alignment.centerLeft, child: Text('Your Order #${_order.number}', style: TextStyle(fontWeight: FontWeight.w900, fontSize: 16, color: c.text)))),
-        Expanded(child: _order.items.isEmpty
+        Padding(padding: const EdgeInsets.fromLTRB(16, 14, 16, 8), child: Row(children: [
+          Expanded(child: Text('Your Order #$_number', style: TextStyle(fontWeight: FontWeight.w900, fontSize: 16, color: c.text))),
+          Text(_orderType == 'dinein' ? 'Dine in' : 'To go', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: c.textMute)),
+          if (count > 0) Padding(padding: const EdgeInsets.only(left: 8), child: _badge('$count', c.primary, c.bg)),
+        ])),
+        Expanded(child: _lines.isEmpty
             ? Center(child: Text('Tap a menu item to start.', style: TextStyle(color: c.textDim, fontWeight: FontWeight.w700)))
-            : ListView(padding: const EdgeInsets.symmetric(horizontal: 12), children: [for (final l in _order.items) _cartItem(c, l)])),
+            : ListView(padding: const EdgeInsets.symmetric(horizontal: 12), children: [for (final l in _lines) _cartItem(c, l)])),
         Container(padding: const EdgeInsets.all(14), decoration: BoxDecoration(border: Border(top: BorderSide(color: c.border))), child: Column(children: [
           _subRow(c, 'Subtotal', money(t.sub), false),
           _subRow(c, 'Tax', money(t.tax), false),
           _subRow(c, 'Total', money(t.total), true),
+          if (stale) Padding(padding: const EdgeInsets.only(top: 6),
+              child: Text('An item in your order is sold out — please remove it.', style: TextStyle(color: c.red, fontSize: 12, fontWeight: FontWeight.w700))),
           const SizedBox(height: 12),
-          PButton(const Text('Pay Now'), size: PBtnSize.lg, expand: true, onPressed: _order.items.isEmpty ? null : _pay),
+          Row(children: [
+            if (_lines.isNotEmpty) ...[
+              PButton(const Text('Clear'), variant: PBtnVariant.ghost, size: PBtnSize.lg, onPressed: () => setState(_lines.clear)),
+              const SizedBox(width: 10),
+            ],
+            Expanded(child: PButton(const Text('Pay Now'), size: PBtnSize.lg, expand: true, onPressed: (_lines.isEmpty || stale) ? null : _pay)),
+          ]),
         ])),
       ]),
     );
   }
 
-  Widget _cartItem(PosColors c, CartLine l) => Container(
+  Widget _cartItem(PosColors c, KioskLine l) {
+    final sold = !_sellable(l);
+    final editable = repo.groupsFor(l.item).isNotEmpty;
+    return GestureDetector(
+      onTap: editable && !sold ? () => _edit(l) : null,
+      child: Container(
         margin: const EdgeInsets.only(bottom: 8), padding: const EdgeInsets.all(10),
-        decoration: BoxDecoration(color: c.card, borderRadius: BorderRadius.circular(12)),
+        decoration: BoxDecoration(color: c.card, borderRadius: BorderRadius.circular(12),
+            border: sold ? Border.all(color: c.red) : null),
         child: Row(children: [
           Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Text(l.name, style: TextStyle(fontWeight: FontWeight.w900, color: c.text)),
-            if (!l.isSimple) Text('${l.size == 'L' ? 'Large' : 'Reg'} · ${l.sugar}% sugar · ${l.ice}% ice', style: TextStyle(fontSize: 11, color: c.textMute, fontWeight: FontWeight.w700)),
-            if (l.toppings.isNotEmpty) Text('+ ${l.toppings.map((t) => t.name).join(', ')}', style: TextStyle(fontSize: 11, color: c.primary, fontWeight: FontWeight.w700)),
+            Row(children: [
+              Flexible(child: Text(l.item.name, style: TextStyle(fontWeight: FontWeight.w900, color: c.text,
+                  decoration: sold ? TextDecoration.lineThrough : null))),
+              if (sold) Padding(padding: const EdgeInsets.only(left: 6), child: _badge('SOLD OUT', c.redA, c.red)),
+            ]),
+            if (l.summary.isNotEmpty) Text(l.summary, style: TextStyle(fontSize: 11, color: c.textMute, fontWeight: FontWeight.w700)),
+            if (l.notes.isNotEmpty) Text('"${l.notes}"', style: TextStyle(fontSize: 11, color: c.primary, fontWeight: FontWeight.w700)),
+            if (editable && !sold) Text('Tap to edit', style: TextStyle(fontSize: 10, color: c.textDim, fontWeight: FontWeight.w700)),
           ])),
-          Row(children: [
+          if (sold)
+            TextButton(onPressed: () => _qty(l, 0), child: Text('Remove', style: TextStyle(color: c.red, fontWeight: FontWeight.w800)))
+          else Row(children: [
             _qbtn(c, '−', () => _qty(l, l.qty - 1)),
             Padding(padding: const EdgeInsets.symmetric(horizontal: 8), child: Text('${l.qty}', style: TextStyle(fontWeight: FontWeight.w900, color: c.text))),
             _qbtn(c, '+', () => _qty(l, l.qty + 1)),
@@ -274,7 +476,9 @@ class _KioskScreenState extends State<KioskScreen> {
           const SizedBox(width: 8),
           Text(money(l.lineTotal), style: TextStyle(fontWeight: FontWeight.w900, color: c.text)),
         ]),
-      );
+      ),
+    );
+  }
 
   Widget _qbtn(PosColors c, String s, VoidCallback onTap) => GestureDetector(onTap: onTap,
       child: Container(width: 28, height: 28, alignment: Alignment.center,
@@ -290,7 +494,6 @@ class _KioskScreenState extends State<KioskScreen> {
       );
 
   Widget _doneScreen(PosColors c) {
-    final o = _done!;
     return Scaffold(backgroundColor: c.bg, body: Center(child: Container(
       width: 420, padding: const EdgeInsets.all(40),
       decoration: BoxDecoration(color: c.panel, borderRadius: BorderRadius.circular(24), border: Border.all(color: c.border)),
@@ -300,20 +503,64 @@ class _KioskScreenState extends State<KioskScreen> {
             child: const Text('✓', style: TextStyle(fontSize: 44, color: Colors.white, fontWeight: FontWeight.w900))),
         const SizedBox(height: 18),
         Text('Order received', style: TextStyle(fontSize: 24, fontWeight: FontWeight.w900, color: c.text)),
-        Text('#${o.number}', style: TextStyle(fontSize: 34, fontWeight: FontWeight.w900, color: c.primary)),
+        Text('#$_doneNumber', style: TextStyle(fontSize: 34, fontWeight: FontWeight.w900, color: c.primary)),
         const SizedBox(height: 8),
-        Text('Your ticket was sent to the counter.', textAlign: TextAlign.center, style: TextStyle(fontSize: 14, color: c.textMute, fontWeight: FontWeight.w700)),
+        Text(_orderType == 'dinein' ? 'We\'ll bring it to you — please take a seat.' : 'Your ticket was sent to the counter.',
+            textAlign: TextAlign.center, style: TextStyle(fontSize: 14, color: c.textMute, fontWeight: FontWeight.w700)),
         const SizedBox(height: 24),
         PButton(const Text('New Order'), size: PBtnSize.lg, onPressed: _reset),
+        const SizedBox(height: 10),
+        Text('Returns to the menu automatically', style: TextStyle(fontSize: 11, color: c.textDim, fontWeight: FontWeight.w600)),
       ]),
     )));
   }
 }
 
+/// "Still there?" prompt — pops `true` (keep) on tap, `false` when the countdown ends.
+class _StillThere extends StatefulWidget {
+  final int seconds;
+  const _StillThere({required this.seconds});
+  @override
+  State<_StillThere> createState() => _StillThereState();
+}
+
+class _StillThereState extends State<_StillThere> {
+  late int _left = widget.seconds;
+  Timer? _t;
+  @override
+  void initState() {
+    super.initState();
+    _t = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (!mounted) return;
+      setState(() => _left--);
+      if (_left <= 0) { _t?.cancel(); Navigator.of(context).pop(false); }
+    });
+  }
+  @override
+  void dispose() { _t?.cancel(); super.dispose(); }
+  @override
+  Widget build(BuildContext context) {
+    final c = PT.c;
+    return Dialog(backgroundColor: Colors.transparent, child: Container(
+      width: 420, padding: const EdgeInsets.all(28),
+      decoration: BoxDecoration(color: c.panel, borderRadius: BorderRadius.circular(18)),
+      child: Column(mainAxisSize: MainAxisSize.min, children: [
+        Text('Still there?', style: TextStyle(fontSize: 24, fontWeight: FontWeight.w900, color: c.text)),
+        const SizedBox(height: 8),
+        Text('Your order will be cleared in $_left s.', style: TextStyle(fontSize: 14, color: c.textMute, fontWeight: FontWeight.w700)),
+        const SizedBox(height: 20),
+        PButton(const Text("I'm still here"), size: PBtnSize.lg, expand: true, onPressed: () => Navigator.of(context).pop(true)),
+        TextButton(onPressed: () => Navigator.of(context).pop(false), child: Text('Start over', style: TextStyle(color: c.textMute, fontWeight: FontWeight.w700))),
+      ]),
+    ));
+  }
+}
+
 // === Kiosk payment (tip + PAX) ===
 class _KioskPayment extends StatefulWidget {
-  final Order order;
-  const _KioskPayment({required this.order});
+  final int number;
+  final double total;
+  const _KioskPayment({required this.number, required this.total});
   @override
   State<_KioskPayment> createState() => _KioskPaymentState();
 }
@@ -354,9 +601,9 @@ class _KioskPaymentState extends State<_KioskPayment> {
   Future<void> _send() async {
     setState(() { _started = true; _busy = true; _result = null; });
     try {
-      final r = await Pax.sale(amount: widget.order.totals.total + _tipAmount, connectionMode: _termMode,
+      final r = await Pax.sale(amount: widget.total + _tipAmount, connectionMode: _termMode,
           host: _termIp.isEmpty ? null : _termIp, port: _termPort, timeout: _termTimeout,
-          terminalSerial: _termSerial, refNum: 'K${widget.order.number}');
+          terminalSerial: _termSerial, refNum: 'K${widget.number}');
       if (!mounted) return;
       setState(() { _busy = false; _result = r; });
     } catch (_) { if (mounted) setState(() { _busy = false; _result = PaxResult(approved: false, message: 'Terminal error'); }); }
@@ -365,7 +612,7 @@ class _KioskPaymentState extends State<_KioskPayment> {
   @override
   Widget build(BuildContext context) {
     final c = PT.c;
-    final t = widget.order.totals;
+    final t = (total: widget.total);
     // Simulated (no terminal configured) must not count as a real paid sale.
     final simulated = _result?.simulated == true;
     final approved = _result?.approved == true && !simulated;
@@ -375,7 +622,7 @@ class _KioskPaymentState extends State<_KioskPayment> {
           decoration: BoxDecoration(color: c.panel, borderRadius: BorderRadius.circular(18)),
           child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
             Text('Pay Now', style: TextStyle(fontSize: 24, fontWeight: FontWeight.w900, color: c.text)),
-            Text('Order #${widget.order.number}', style: TextStyle(fontSize: 13, color: c.textMute, fontWeight: FontWeight.w800)),
+            Text('Order #${widget.number}', style: TextStyle(fontSize: 13, color: c.textMute, fontWeight: FontWeight.w800)),
             Container(margin: const EdgeInsets.symmetric(vertical: 14), padding: const EdgeInsets.all(16),
                 decoration: BoxDecoration(color: c.card, borderRadius: BorderRadius.circular(12)),
                 child: Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [

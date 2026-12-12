@@ -144,7 +144,7 @@ class _RootGateState extends State<RootGate> {
           body: SafeArea(child: SettingsScreen(initialTab: Uri.base.queryParameters['tab'] ?? 'pax', onEnterKiosk: () {})));
     }
     if (preview == 'kiosk') {
-      return KioskScreen(onExit: () {});
+      return KioskScreen(onExit: () {}, previewSlug: Uri.base.queryParameters['menu']);
     }
     if (preview == 'reports') {
       return const Scaffold(backgroundColor: Color(0xFF0F1419), body: SafeArea(child: ReportsScreen()));

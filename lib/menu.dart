@@ -14,13 +14,18 @@ class MenuCategory {
 class ModOption {
   final String id, name;
   final double priceDelta;
-  ModOption(this.id, this.name, this.priceDelta);
+  final bool available, is86d; // additive: option-level sold out (online page parity)
+  ModOption(this.id, this.name, this.priceDelta, {this.available = true, this.is86d = false});
+  bool get sellable => available && !is86d;
 }
 
 class ModGroup {
   final String id, name;
   final List<ModOption> options;
-  ModGroup(this.id, this.name, this.options);
+  final int minSelect, maxSelect; // additive: Required (min>=1) / single (max==1) / multi
+  ModGroup(this.id, this.name, this.options, {this.minSelect = 0, this.maxSelect = 1});
+  bool get required => minSelect >= 1;
+  bool get single => maxSelect == 1;
 }
 
 class MenuItem {
@@ -60,7 +65,34 @@ class MenuRepo {
   Future<void> load() async {
     final m = await Api.instance.getMenu();
     if (m['ok'] == true && m['menu'] != null) {
+      _parse(Map<String, dynamic>.from(m['menu']));
+    }
+    final s = await Api.instance.getSettings();
+    if (s['ok'] == true) {
+      taxRate = _d(Map<String, dynamic>.from(s['settings'] ?? {})['shop']?['taxRate']);
+    }
+    loaded = true;
+  }
+
+  /// Additive (web preview / QA): load a store's PUBLIC menu by slug — same
+  /// payload the online order page uses (no auth). `categoryId`/`basePrice`
+  /// are mapped onto the POS field names so every screen renders unchanged.
+  Future<void> loadPublic(String slug) async {
+    final m = await Api.instance.getPublicMenu(slug);
+    if (m['ok'] == true && m['menu'] != null) {
       final menu = Map<String, dynamic>.from(m['menu']);
+      menu['items'] = ((menu['items'] ?? []) as List).map((e) {
+        final i = Map<String, dynamic>.from(e);
+        return {...i, 'category': i['category'] ?? i['categoryId'], 'price': i['price'] ?? i['basePrice']};
+      }).toList();
+      _parse(menu);
+      taxRate = _d(m['taxRate']);
+    }
+    loaded = true;
+  }
+
+  void _parse(Map<String, dynamic> menu) {
+    {
       raw = menu;
       categories = ((menu['categories'] ?? []) as List)
           .map((c) => MenuCategory((c['id'] ?? '').toString(), (c['name'] ?? '').toString(), (c['icon'] ?? '🍽️').toString()))
@@ -87,17 +119,19 @@ class MenuRepo {
             (g['id'] ?? '').toString(),
             (g['name'] ?? '').toString(),
             ((g['options'] ?? []) as List)
-                .map((o) => ModOption((o['id'] ?? '').toString(), (o['name'] ?? '').toString(), _d(o['priceDelta'])))
+                .map((o) => ModOption((o['id'] ?? '').toString(), (o['name'] ?? '').toString(), _d(o['priceDelta']),
+                    available: o['available'] != false, is86d: o['is86d'] == true))
                 .toList(),
+            minSelect: int.tryParse('${g['minSelect'] ?? 0}') ?? 0,
+            maxSelect: int.tryParse('${g['maxSelect'] ?? 1}') ?? 1,
           ),
       };
     }
-    final s = await Api.instance.getSettings();
-    if (s['ok'] == true) {
-      taxRate = _d(Map<String, dynamic>.from(s['settings'] ?? {})['shop']?['taxRate']);
-    }
-    loaded = true;
   }
+
+  /// Modifier groups attached to an item, in the item's own order (missing ids skipped).
+  List<ModGroup> groupsFor(MenuItem item) =>
+      [for (final id in item.modifierGroupIds) if (groups[id] != null) groups[id]!];
 
   List<Map<String, dynamic>> get rawItems => List<Map<String, dynamic>>.from(((raw['items'] ?? []) as List).map((e) => Map<String, dynamic>.from(e)));
 

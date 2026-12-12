@@ -253,6 +253,11 @@ class Api {
 
   // ---- Menu + counter orders (POS sell mode) ----
   Future<Map<String, dynamic>> getMenu() => _get('/api/menu');
+  /// Public (no-auth) menu of a store by slug — used by the kiosk web preview.
+  /// Public quote (same as the online page): server re-prices + rejects sold-out lines.
+  Future<Map<String, dynamic>> quotePublicCart(String slug, List<Map<String, dynamic>> items) =>
+      _post('/api/public/stores/${Uri.encodeComponent(slug)}/orders/quote', {'items': items}, auth: false);
+  Future<Map<String, dynamic>> getPublicMenu(String slug) => _get('/api/public/stores/${Uri.encodeComponent(slug)}/menu');
   Future<Map<String, dynamic>> getSettings() => _get('/api/settings');
   Future<Map<String, dynamic>> createOrder(Map<String, dynamic> order) => _post('/api/orders', order);
   Future<Map<String, dynamic>> saveMenu(Map<String, dynamic> menu) => _post('/api/menu', menu);
