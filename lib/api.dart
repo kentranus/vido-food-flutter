@@ -54,6 +54,9 @@ class OnlineOrder {
   final String paymentStatus;
   final String createdAt;
   final bool shouldPrint; // server flag: confirmed but not yet printed anywhere
+  // Promo / discount (additive 2026-12) — server-computed, display only.
+  final double discount;
+  final String promoCode;
   OnlineOrder({
     required this.id,
     this.number,
@@ -71,6 +74,8 @@ class OnlineOrder {
     required this.paymentStatus,
     required this.createdAt,
     this.shouldPrint = false,
+    this.discount = 0,
+    this.promoCode = '',
   });
   static double _d(dynamic v) => v == null ? 0 : (v is num ? v.toDouble() : double.tryParse('$v') ?? 0);
   factory OnlineOrder.fromJson(Map<String, dynamic> j) => OnlineOrder(
@@ -90,6 +95,8 @@ class OnlineOrder {
         paymentStatus: (j['paymentStatus'] ?? '').toString(),
         createdAt: (j['createdAt'] ?? '').toString(),
         shouldPrint: j['shouldPrint'] == true,
+        discount: _d(j['discount']),
+        promoCode: (j['promoCode'] ?? '').toString(),
       );
   bool get isCard => paymentStatus == 'authorized' || paymentStatus == 'captured' || paymentStatus == 'card';
 }
@@ -255,8 +262,14 @@ class Api {
   Future<Map<String, dynamic>> getMenu() => _get('/api/menu');
   /// Public (no-auth) menu of a store by slug — used by the kiosk web preview.
   /// Public quote (same as the online page): server re-prices + rejects sold-out lines.
-  Future<Map<String, dynamic>> quotePublicCart(String slug, List<Map<String, dynamic>> items) =>
-      _post('/api/public/stores/${Uri.encodeComponent(slug)}/orders/quote', {'items': items}, auth: false);
+  Future<Map<String, dynamic>> quotePublicCart(String slug, List<Map<String, dynamic>> items, {String promoCode = ''}) =>
+      _post('/api/public/stores/${Uri.encodeComponent(slug)}/orders/quote', {'items': items, if (promoCode.isNotEmpty) 'promoCode': promoCode}, auth: false);
+  /// Kiosk quote (logged-in device; store from session) — same pricing + promo as the online page.
+  Future<Map<String, dynamic>> quoteKioskCart(List<Map<String, dynamic>> items, {double tip = 0, String promoCode = ''}) =>
+      _post('/api/online-orders/quote', {'items': items, 'tip': tip, if (promoCode.isNotEmpty) 'promoCode': promoCode});
+  /// POS promo code check — server returns the discount for this subtotal (app never computes it).
+  Future<Map<String, dynamic>> promoCheck(String code, double subtotal) =>
+      _post('/api/promos/check', {'code': code.trim().toUpperCase(), 'subtotal': subtotal});
   Future<Map<String, dynamic>> getPublicMenu(String slug) => _get('/api/public/stores/${Uri.encodeComponent(slug)}/menu');
   Future<Map<String, dynamic>> getSettings() => _get('/api/settings');
   Future<Map<String, dynamic>> createOrder(Map<String, dynamic> order) => _post('/api/orders', order);

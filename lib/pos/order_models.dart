@@ -66,6 +66,9 @@ class Order {
   String note;
   final String createdAt;
   String status;
+  /// Promo code applied (additive 2026-12). When set, `discount`/`discountType`
+  /// hold the promo's server-validated value (percent or amount).
+  String? promoCode;
   Order({required this.id, required this.number, this.type = 'togo', List<CartLine>? items,
     this.discount = 0, this.discountType = 'amount', this.note = '', required this.createdAt, this.status = 'open'})
       : items = items ?? [];
@@ -151,7 +154,9 @@ Map<String, dynamic> orderToApi(Order o, {String? paymentMethod, double tip = 0,
       'type': o.type,
       'orderType': o.type.toUpperCase(),
       'note': o.note,
-      'discount': o.discount,
+      'discount': o.totals.discount,
+      'discountType': o.discount > 0 ? (o.promoCode != null ? 'promo' : o.discountType) : '',
+      if (o.promoCode != null && o.promoCode!.isNotEmpty && o.totals.discount > 0) 'promoCode': o.promoCode,
       'subtotal': o.totals.sub,
       'tax': o.totals.tax,
       'total': o.totals.total + tip,

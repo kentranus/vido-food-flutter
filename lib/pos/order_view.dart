@@ -152,7 +152,26 @@ class _OrderViewState extends State<OrderView> {
       context: context, barrierColor: PT.c.overlay,
       builder: (_) => _DiscountDialog(order: _active),
     );
-    if (res != null) _updateActive(() { _active.discount = res.value; _active.discountType = res.type; });
+    if (res != null) _updateActive(() { _active.discount = res.value; _active.discountType = res.type; _active.promoCode = null; });
+  }
+
+  /// Promo code (additive 2026-12): codes the owner created in Store Dashboard
+  /// › Promotions. No PIN needed — the server validates the code and decides
+  /// the discount; a manual Discount and a promo replace each other.
+  Future<void> _openPromo() async {
+    final o = _active;
+    final res = await showDialog<PromoResult>(
+      context: context, barrierColor: PT.c.overlay,
+      builder: (_) => PromoCodeDialog(
+        current: o.promoCode ?? '', subtotal: o.totals.sub,
+        check: (code) => Api.instance.promoCheck(code, o.totals.sub),
+      ),
+    );
+    if (res == null || !mounted) return;
+    _updateActive(() {
+      if (res.code.isEmpty) { o.promoCode = null; o.discount = 0; o.discountType = 'amount'; }
+      else { o.promoCode = res.code; o.discount = res.value; o.discountType = res.type == 'fixed' ? 'amount' : 'percent'; }
+    });
   }
 
   Future<void> _openNote() async {
@@ -175,6 +194,16 @@ class _OrderViewState extends State<OrderView> {
 
   Future<void> _openPayment() async {
     final o = _active;
+    if (o.promoCode != null && o.promoCode!.isNotEmpty) {
+      // Cart may have changed since the code was applied (min order etc.).
+      final r = await Api.instance.promoCheck(o.promoCode!, o.totals.sub);
+      if (!mounted) return;
+      if (r['ok'] != true && r['status'] != 0) { // status 0 = offline → keep what the server already approved
+        _updateActive(() { o.promoCode = null; o.discount = 0; o.discountType = 'amount'; });
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Promo removed: ${r['error'] ?? 'code no longer valid'}')));
+        return;
+      }
+    }
     _pushDisplay(o, state: 'payment'); // mirror amount due on the 2nd screen
     final pay = await showDialog<Map<String, dynamic>>(
       context: context, barrierColor: PT.c.overlay,
@@ -601,8 +630,11 @@ class _OrderViewState extends State<OrderView> {
       decoration: BoxDecoration(border: Border(top: BorderSide(color: c.border))),
       child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, mainAxisSize: MainAxisSize.min, children: [
         Row(children: [
-          _chip(c, '🏷️ ${o.discount > 0 ? (o.discountType == 'percent' ? '${o.discount.toStringAsFixed(0)}% off' : '-${money(o.discount)}') : 'Discount'}',
-              active: o.discount > 0, activeColor: c.primary, onTap: _openDiscount),
+          _chip(c, '🏷️ ${o.discount > 0 && o.promoCode == null ? (o.discountType == 'percent' ? '${o.discount.toStringAsFixed(0)}% off' : '-${money(o.discount)}') : 'Discount'}',
+              active: o.discount > 0 && o.promoCode == null, activeColor: c.primary, onTap: _openDiscount),
+          const SizedBox(width: 6),
+          _chip(c, '🎟️ ${o.promoCode != null && o.promoCode!.isNotEmpty ? o.promoCode! : 'Promo'}',
+              active: o.promoCode != null && o.promoCode!.isNotEmpty, activeColor: c.green, onTap: _openPromo),
           const SizedBox(width: 6),
           _chip(c, '📝 ${o.note.isNotEmpty ? 'Note ✓' : 'Note'}', active: o.note.isNotEmpty, activeColor: c.cyan, onTap: _openNote),
         ]),
@@ -612,7 +644,7 @@ class _OrderViewState extends State<OrderView> {
           decoration: BoxDecoration(color: c.card, borderRadius: BorderRadius.circular(12)),
           child: Column(children: [
             _subRow(c, 'Subtotal', money(t.sub), c.text),
-            if (t.discount > 0) _subRow(c, 'Discount', '−${money(t.discount)}', c.primary),
+            if (t.discount > 0) _subRow(c, o.promoCode != null && o.promoCode!.isNotEmpty ? 'Promo ${o.promoCode}' : 'Discount', '−${money(t.discount)}', c.primary),
             _subRow(c, 'Tax (${(ShopConfig.tax * 100).toStringAsFixed(2)}%)', money(t.tax), c.text),
             Container(
               margin: const EdgeInsets.only(top: 8), padding: const EdgeInsets.only(top: 8),
@@ -820,6 +852,69 @@ class _DiscountDialogState extends State<_DiscountDialog> {
         const SizedBox(width: 8),
         Expanded(flex: 2, child: PButton(const Text('Apply'), expand: true,
             onPressed: () => Navigator.of(context).pop((value: double.tryParse(_value.text) ?? 0, type: _type)))),
+      ]),
+    ]));
+  }
+}
+
+// ============================================================================
+// PROMO CODE DIALOG (additive 2026-12) — POS + shared by tests/previews.
+// `check` = server call ({ok, promo:{code,type,value}, discount} | {ok:false,error}).
+// ============================================================================
+class PromoResult {
+  final String code, type; // code '' = removed; type 'percent' | 'fixed'
+  final double value, minSubtotal;
+  const PromoResult(this.code, this.type, this.value, {this.minSubtotal = 0});
+}
+
+class PromoCodeDialog extends StatefulWidget {
+  final String current;
+  final double subtotal;
+  final Future<Map<String, dynamic>> Function(String code) check;
+  const PromoCodeDialog({super.key, required this.current, required this.subtotal, required this.check});
+  @override
+  State<PromoCodeDialog> createState() => _PromoCodeDialogState();
+}
+
+class _PromoCodeDialogState extends State<PromoCodeDialog> {
+  late final _code = TextEditingController(text: widget.current);
+  String _error = '';
+  bool _busy = false;
+
+  Future<void> _apply() async {
+    final code = _code.text.trim().toUpperCase();
+    if (code.isEmpty) { setState(() => _error = 'Enter a promo code'); return; }
+    setState(() { _busy = true; _error = ''; });
+    final r = await widget.check(code);
+    if (!mounted) return;
+    if (r['ok'] == true && r['promo'] is Map) {
+      final p = Map<String, dynamic>.from(r['promo']);
+      Navigator.of(context).pop(PromoResult((p['code'] ?? code).toString(), (p['type'] ?? 'percent').toString(), ((p['value'] ?? 0) as num).toDouble(),
+          minSubtotal: ((p['minSubtotal'] ?? 0) as num).toDouble()));
+      return;
+    }
+    setState(() { _busy = false; _error = (r['status'] == 0 ? 'No connection — promo codes need internet' : (r['error'] ?? 'Invalid or expired promo code')).toString(); });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = PT.c;
+    return _PosDialog(maxWidth: 420, child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      Text('🎟️ Promo Code', style: TextStyle(fontSize: 20, fontWeight: FontWeight.w900, color: c.text)),
+      const SizedBox(height: 4),
+      Text('Codes are set up in Store Dashboard › Promotions.', style: TextStyle(fontSize: 12, color: c.textMute, fontWeight: FontWeight.w700)),
+      const SizedBox(height: 14),
+      PField(label: 'Code', child: PInput(controller: _code, hintText: 'e.g. WELCOME10', autofocus: true,
+          capitalization: TextCapitalization.characters, onSubmitted: (_) => _apply())),
+      if (_error.isNotEmpty) Padding(padding: const EdgeInsets.only(bottom: 10),
+          child: Text(_error, style: TextStyle(color: c.red, fontWeight: FontWeight.w800, fontSize: 13))),
+      Row(children: [
+        if (widget.current.isNotEmpty) ...[
+          Expanded(flex: 1, child: PButton(const Text('Remove'), variant: PBtnVariant.ghost, expand: true,
+              onPressed: _busy ? null : () => Navigator.of(context).pop(const PromoResult('', '', 0)))),
+          const SizedBox(width: 8),
+        ],
+        Expanded(flex: 2, child: PButton(Text(_busy ? 'Checking…' : 'Apply'), expand: true, onPressed: _busy ? null : _apply)),
       ]),
     ]));
   }
@@ -1266,7 +1361,7 @@ class _PaxFlowState extends State<_PaxFlow> {
         for (final l in o.items) row('${l.qty}× ${l.name}', money(l.lineTotal)),
         dashed(),
         row('Subtotal', money(t.sub)),
-        if (t.discount > 0) row('Discount', '−${money(t.discount)}'),
+        if (t.discount > 0) row(o.promoCode != null && o.promoCode!.isNotEmpty ? 'Promo ${o.promoCode}' : 'Discount', '−${money(t.discount)}'),
         row('Tax (${(ShopConfig.tax * 100).toStringAsFixed(2)}%)', money(t.tax)),
         dashed(),
         row('TOTAL DUE', money(t.total), color: c.primary, bold: true),
@@ -1320,7 +1415,7 @@ class _ReceiptDialog extends StatelessWidget {
           Padding(padding: const EdgeInsets.symmetric(vertical: 8), child: DecoratedBox(
               decoration: BoxDecoration(border: Border(bottom: BorderSide(color: c.border))), child: const SizedBox(width: double.infinity))),
           row('Subtotal', money(t.sub)),
-          if (t.discount > 0) row('Discount', '−${money(t.discount)}'),
+          if (t.discount > 0) row(order.promoCode != null && order.promoCode!.isNotEmpty ? 'Promo ${order.promoCode}' : 'Discount', '−${money(t.discount)}'),
           row('Tax', money(t.tax)),
           if (tip > 0) row('Tip', money(tip)),
           row('TOTAL', money(grand), color: c.primary, bold: true),
@@ -1348,6 +1443,7 @@ class _ReceiptDialog extends StatelessWidget {
               type: orderTypeOf(order.type).label,
               items: order.items.map((l) => {'qty': l.qty, 'name': l.name, 'lineTotal': l.lineTotal}).toList(),
               subtotal: t.sub, tax: t.tax, tip: tip, total: grand,
+              discount: t.discount, promoCode: order.promoCode ?? '',
               paymentMethod: (pay['method'] ?? '').toString(), cashReceived: cash, change: change,
               giftCodeMasked: order.giftCodeMasked ?? '', giftApplied: order.giftApplied,
               giftRemaining: order.giftRemaining);

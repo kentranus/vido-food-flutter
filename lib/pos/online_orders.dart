@@ -210,6 +210,7 @@ class OnlineOrdersController extends ChangeNotifier {
         storeName: Api.instance.storeName, number: o.number ?? o.id, type: o.orderType,
         items: o.items.map((it) => {'qty': it.quantity, 'name': it.name, 'lineTotal': it.lineTotal}).toList(),
         subtotal: o.subtotal, tax: o.tax, tip: o.tip, total: o.total,
+        discount: o.discount, promoCode: o.promoCode,
         paymentMethod: o.isCard || o.paymentStatus == 'paid' ? 'card' : '');
     } catch (e) { if (kDebugMode) print('print receipt failed: $e'); }
   }
@@ -359,6 +360,7 @@ class _NewOrderTakeoverState extends State<NewOrderTakeover> {
             // totals
             Padding(padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12), child: Column(children: [
               _row(c, 'Subtotal', money(o.subtotal)),
+              if (o.discount > 0) _row(c, o.promoCode.isNotEmpty ? 'Promo ${o.promoCode}' : 'Discount', '−${money(o.discount)}'),
               if (o.tax > 0) _row(c, 'Tax', money(o.tax)),
               if (o.tip > 0) _row(c, 'Tip', money(o.tip)),
               _row(c, 'Total', money(o.total), big: true),

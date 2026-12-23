@@ -123,6 +123,7 @@ class _OrderDetailState extends State<_OrderDetail> {
       await printReceipt(storeName: Api.instance.storeName.isEmpty ? 'Vido Food' : Api.instance.storeName,
           number: '${o['number'] ?? o['id']}', type: (o['type'] ?? o['orderType'] ?? 'TO GO').toString(), items: items,
           subtotal: _d(o['subtotal']), tax: _d(o['taxAmount'] ?? o['tax']), tip: _d(o['tip']), total: _d(o['total']),
+          discount: _d(o['discount']), promoCode: (o['promoCode'] ?? '').toString(),
           paymentMethod: (o['paymentMethod'] ?? '').toString(), cashReceived: _d(o['cashReceived']), change: _d(o['changeGiven'] ?? o['change']));
     } catch (_) {}
   }
@@ -182,6 +183,7 @@ class _OrderDetailState extends State<_OrderDetail> {
             const SizedBox(height: 12),
             Container(padding: const EdgeInsets.all(14), decoration: BoxDecoration(color: c.card, borderRadius: BorderRadius.circular(12)), child: Column(children: [
               row('Subtotal', money(_d(o['subtotal']))),
+              if (_d(o['discount']) > 0) row((o['promoCode'] ?? '').toString().isNotEmpty ? 'Promo ${o['promoCode']}' : 'Discount', '−${money(_d(o['discount']))}'),
               row('Tax', money(_d(o['taxAmount'] ?? o['tax']))),
               if (_d(o['tip']) > 0) row('Tip', money(_d(o['tip']))),
               const Divider(),

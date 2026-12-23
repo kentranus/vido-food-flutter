@@ -11,6 +11,7 @@ import 'default_menu.dart';
 import 'kiosk_item_sheet.dart';
 import 'kiosk_setup.dart';
 import 'order_models.dart';
+import 'order_view.dart' show PromoCodeDialog, PromoResult;
 
 /// Kiosk — customer self-order, large tiles, portrait + landscape layouts, tip +
 /// PAX card payment, "Order received" screen. Hidden admin: tap top-left 5× →
@@ -24,7 +25,9 @@ class KioskScreen extends StatefulWidget {
   /// Web preview / QA only: load this store's PUBLIC menu (no login) and skip
   /// card payment. Never set in the real app.
   final String? previewSlug;
-  const KioskScreen({super.key, required this.onExit, this.previewSlug});
+  /// Tests / previews only: replaces the server quote call `(items, promoCode)`.
+  final Future<Map<String, dynamic>> Function(List<Map<String, dynamic>> items, String promoCode)? quoteFn;
+  const KioskScreen({super.key, required this.onExit, this.previewSlug, this.quoteFn});
   @override
   State<KioskScreen> createState() => _KioskScreenState();
 }
@@ -48,6 +51,12 @@ class _KioskScreenState extends State<KioskScreen> {
   late final MenuSyncListener _menuSync;
   Timer? _idle, _doneTimer;
   bool _asking = false;
+  // Promo code (additive 2026-12) — validated by the server; the kiosk only
+  // mirrors the rule locally so the cart updates instantly while items change.
+  String _promoCode = '', _promoType = '';
+  double _promoValue = 0, _promoMin = 0;
+  Map<String, dynamic>? _serverQuote; // last server quote (used for the charge amount)
+  bool get _hasPromo => _promoCode.isNotEmpty;
 
   bool get _preview => widget.previewSlug != null;
 
@@ -175,25 +184,67 @@ class _KioskScreenState extends State<KioskScreen> {
 
   void _qty(KioskLine l, int q) => setState(() { if (q <= 0) { _lines.removeWhere((x) => x.id == l.id); } else { l.qty = q; } });
 
-  ({double sub, double tax, double total}) get _totals {
+  double _r2(double v) => double.parse(v.toStringAsFixed(2));
+
+  ({double sub, double discount, double tax, double total}) get _totals {
     final sub = _lines.fold(0.0, (s, l) => s + l.lineTotal);
-    final tax = double.parse((sub * ShopConfig.tax).toStringAsFixed(2));
-    return (sub: sub, tax: tax, total: sub + tax);
+    var disc = 0.0;
+    if (_hasPromo && sub >= _promoMin) disc = _promoType == 'fixed' ? _promoValue : sub * _promoValue / 100;
+    disc = _r2(disc.clamp(0, sub).toDouble());
+    final tax = _r2((sub - disc) * ShopConfig.tax);
+    return (sub: sub, discount: disc, tax: tax, total: _r2(sub - disc + tax));
   }
 
   List<Map<String, dynamic>> get _apiLines => _lines.map((l) => l.toApi()).toList();
 
+  /// Server quote for the current cart (+ promo). Logged-in kiosk → store from
+  /// session; web preview → public store endpoint; tests → injected fn.
+  Future<Map<String, dynamic>> _quote(String promoCode) {
+    if (widget.quoteFn != null) return widget.quoteFn!(_apiLines, promoCode);
+    if (_preview) return Api.instance.quotePublicCart(widget.previewSlug!, _apiLines, promoCode: promoCode);
+    return Api.instance.quoteKioskCart(_apiLines, promoCode: promoCode);
+  }
+
+  void _clearPromo() { _promoCode = ''; _promoType = ''; _promoValue = 0; _promoMin = 0; _serverQuote = null; }
+
+  Future<void> _promoDialog() async {
+    _touch();
+    final res = await showDialog<PromoResult>(context: context, barrierColor: PT.c.overlay,
+      builder: (_) => PromoCodeDialog(current: _promoCode, subtotal: _totals.sub, check: (code) async {
+        final r = await _quote(code);
+        if (r['ok'] == true && r['promoError'] == null && r['promo'] is Map) {
+          return {'ok': true, 'promo': r['promo'], 'discount': (r['quote']?['discount'] ?? 0)};
+        }
+        return {'ok': false, 'status': r['status'], 'error': r['promoError'] ?? r['error']};
+      }));
+    if (res == null || !mounted) return;
+    setState(() {
+      if (res.code.isEmpty) { _clearPromo(); return; }
+      _promoCode = res.code; _promoType = res.type; _promoValue = res.value; _promoMin = res.minSubtotal;
+    });
+    _touch();
+  }
+
   /// Server-side cart check (same quote the online page uses) BEFORE the card
-  /// is charged: catches items/options 86'd seconds ago on another device.
+  /// is charged: catches items/options 86'd seconds ago on another device and
+  /// a promo that expired / no longer meets its minimum. Keeps the server's
+  /// numbers so the card is charged EXACTLY what the order will store.
   /// Falls back to the local check when the store has no public endpoint.
   Future<String?> _serverCheck() async {
     await _reloadMenu();
+    _serverQuote = null;
     final stale = _lines.where((l) => !_sellable(l)).toList();
     if (stale.isNotEmpty) return '${stale.map((l) => '"${l.item.name}"').join(', ')} is sold out — please remove it.';
     final slug = _preview ? widget.previewSlug! : Api.instance.storeSlug;
-    if (slug.isEmpty) return null;
-    final r = await Api.instance.quotePublicCart(slug, _apiLines);
-    if (r['ok'] == true || r['status'] == 404 || r['status'] == 0) return null;
+    if (slug.isEmpty && widget.quoteFn == null) return null;
+    final r = await _quote(_promoCode);
+    if (r['ok'] == true) {
+      if (_hasPromo && r['promoError'] != null) { final e = r['promoError'].toString(); _clearPromo(); return 'Promo code removed: $e'; }
+      if (r['quote'] is Map) _serverQuote = Map<String, dynamic>.from(r['quote']);
+      return null;
+    }
+    if (r['status'] == 0 && _hasPromo) return 'No connection — the promo code could not be verified. Please try again or remove it.';
+    if (r['status'] == 404 || r['status'] == 0) return null;
     return (r['error'] ?? 'Could not verify your order').toString();
   }
 
@@ -212,20 +263,25 @@ class _KioskScreenState extends State<KioskScreen> {
     }
     double tip = 0;
     Map<String, dynamic> pay = {'method': 'card'};
+    // Server numbers win when we have them (promo/tax rounding identical to the stored order).
+    final q = _serverQuote;
+    double d(String k, double fallback) => q != null && q[k] is num ? (q[k] as num).toDouble() : fallback;
+    final lt = _totals;
+    final t = (sub: d('subtotal', lt.sub), discount: d('discount', lt.discount), tax: d('tax', lt.tax), total: d('total', lt.total));
     if (_preview) {
       tip = 0;
     } else {
       final res = await showDialog<Map<String, dynamic>>(context: context, barrierColor: PT.c.overlay,
-          builder: (_) => _KioskPayment(number: _number, total: _totals.total));
+          builder: (_) => _KioskPayment(number: _number, total: t.total));
       if (res == null || !mounted) return;
       tip = (res['tip'] ?? 0.0) as double;
       pay = res;
     }
-    final t = _totals;
     final body = <String, dynamic>{
       'number': _number, 'type': _orderType, 'orderType': _orderType == 'dinein' ? 'DINE_IN' : 'TAKEOUT',
       'customer': 'Walk-in', 'customerName': 'Walk-in', 'note': '',
       'subtotal': t.sub, 'tax': t.tax, 'tip': tip, 'total': t.total + tip,
+      if (_hasPromo && t.discount > 0) ...{'promoCode': _promoCode, 'discount': t.discount},
       'paymentMethod': 'card', 'cardLast4': pay['cardLast4'] ?? '', 'cardType': pay['cardType'] ?? '', 'authCode': pay['authCode'] ?? '',
       'items': _apiLines,
     };
@@ -243,7 +299,7 @@ class _KioskScreenState extends State<KioskScreen> {
 
   void _reset() {
     _doneTimer?.cancel();
-    setState(() { _lines.clear(); _orderType = 'togo'; _activeCat = 'all'; _search = ''; _done = false; _number = OrderCounter.next(); });
+    setState(() { _lines.clear(); _clearPromo(); _orderType = 'togo'; _activeCat = 'all'; _search = ''; _done = false; _number = OrderCounter.next(); });
     _touch();
   }
 
@@ -417,7 +473,7 @@ class _KioskScreenState extends State<KioskScreen> {
     final stale = _lines.any((l) => !_sellable(l));
     return Container(
       width: portrait ? null : 360,
-      height: portrait ? 300 : null,
+      height: portrait ? 340 : null, // +40 (2026-12) for the promo row; cart list keeps room for ~2 lines
       decoration: BoxDecoration(color: c.panel, border: Border(
           left: portrait ? BorderSide.none : BorderSide(color: c.border),
           top: portrait ? BorderSide(color: c.border) : BorderSide.none)),
@@ -431,7 +487,17 @@ class _KioskScreenState extends State<KioskScreen> {
             ? Center(child: Text('Tap a menu item to start.', style: TextStyle(color: c.textDim, fontWeight: FontWeight.w700)))
             : ListView(padding: const EdgeInsets.symmetric(horizontal: 12), children: [for (final l in _lines) _cartItem(c, l)])),
         Container(padding: const EdgeInsets.all(14), decoration: BoxDecoration(border: Border(top: BorderSide(color: c.border))), child: Column(children: [
+          // Promo code row — same codes as the online order page (Store Dashboard › Promotions).
+          if (_lines.isNotEmpty) GestureDetector(onTap: _promoDialog, behavior: HitTestBehavior.opaque, child: Container(
+            height: 32, margin: const EdgeInsets.only(bottom: 6), padding: const EdgeInsets.symmetric(horizontal: 10),
+            decoration: BoxDecoration(color: c.card, borderRadius: BorderRadius.circular(10), border: Border.all(color: _hasPromo ? c.green : c.border)),
+            child: Row(children: [
+              Expanded(child: Text(_hasPromo ? '🎟️ $_promoCode applied' : '🎟️ Add promo code', overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.w800, color: _hasPromo ? c.green : c.text))),
+              Text(_hasPromo ? 'Change' : 'Add', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w900, color: c.primary)),
+            ]))),
           _subRow(c, 'Subtotal', money(t.sub), false),
+          if (t.discount > 0) _subRow(c, 'Promo $_promoCode', '−${money(t.discount)}', false, color: c.green),
           _subRow(c, 'Tax', money(t.tax), false),
           _subRow(c, 'Total', money(t.total), true),
           if (stale) Padding(padding: const EdgeInsets.only(top: 6),
@@ -439,7 +505,7 @@ class _KioskScreenState extends State<KioskScreen> {
           const SizedBox(height: 12),
           Row(children: [
             if (_lines.isNotEmpty) ...[
-              PButton(const Text('Clear'), variant: PBtnVariant.ghost, size: PBtnSize.lg, onPressed: () => setState(_lines.clear)),
+              PButton(const Text('Clear'), variant: PBtnVariant.ghost, size: PBtnSize.lg, onPressed: () => setState(() { _lines.clear(); _clearPromo(); })),
               const SizedBox(width: 10),
             ],
             Expanded(child: PButton(const Text('Pay Now'), size: PBtnSize.lg, expand: true, onPressed: (_lines.isEmpty || stale) ? null : _pay)),
@@ -488,11 +554,11 @@ class _KioskScreenState extends State<KioskScreen> {
           decoration: BoxDecoration(color: c.primary, shape: BoxShape.circle),
           child: Text(s, style: TextStyle(color: c.bg, fontWeight: FontWeight.w900, fontSize: 16))));
 
-  Widget _subRow(PosColors c, String k, String v, bool big) => Padding(
+  Widget _subRow(PosColors c, String k, String v, bool big, {Color? color}) => Padding(
         padding: const EdgeInsets.symmetric(vertical: 3),
         child: Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-          Text(k, style: TextStyle(fontWeight: big ? FontWeight.w900 : FontWeight.w700, fontSize: big ? 18 : 14, color: big ? c.text : c.textMute)),
-          Text(v, style: TextStyle(fontWeight: big ? FontWeight.w900 : FontWeight.w700, fontSize: big ? 18 : 14, color: big ? c.primary : c.textMute)),
+          Text(k, style: TextStyle(fontWeight: big ? FontWeight.w900 : FontWeight.w700, fontSize: big ? 18 : 14, color: color ?? (big ? c.text : c.textMute))),
+          Text(v, style: TextStyle(fontWeight: big ? FontWeight.w900 : FontWeight.w700, fontSize: big ? 18 : 14, color: color ?? (big ? c.primary : c.textMute))),
         ]),
       );
 

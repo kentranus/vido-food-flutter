@@ -106,6 +106,8 @@ Future<void> printReceipt({
   String giftCodeMasked = '',
   double giftApplied = 0,
   double giftRemaining = 0,
+  double discount = 0,     // promo / manual discount (additive 2026-12)
+  String promoCode = '',
 }) async {
   String m(num v) => '\$${v.toStringAsFixed(2)}';
   final doc = pw.Document();
@@ -123,6 +125,7 @@ Future<void> printReceipt({
         ]),
       _line(),
       _kv('Subtotal', m(subtotal)),
+      if (discount > 0) _kv(promoCode.isNotEmpty ? 'Promo $promoCode' : 'Discount', '-${m(discount)}'),
       _kv('Tax', m(tax)),
       if (tip > 0) _kv('Tip', m(tip)),
       pw.SizedBox(height: 2),
