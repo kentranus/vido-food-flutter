@@ -257,6 +257,20 @@ class Api {
       _post('/api/online-orders/$id/print', {'status': 'accepted'});
   Future<Map<String, dynamic>> registerFcmToken(String t) =>
       _post('/api/devices/fcm-token', {'token': t, 'platform': 'flutter'});
+  /// Kiosk mode / unlink: this tablet must stop receiving "new order" pushes.
+  Future<Map<String, dynamic>> unregisterFcmToken(String t) =>
+      _post('/api/devices/fcm-token/remove', {'token': t, 'platform': 'flutter'});
+
+  /// Like [fetchOnlineOrders] but returns null on network/server error, so the
+  /// orders board can keep its last good list (and its chime) through a blip
+  /// instead of blanking out. [] means the store really has no orders.
+  Future<List<OnlineOrder>?> fetchOnlineOrdersOrNull() async {
+    if (!isLoggedIn) return null;
+    final j = await _get('/api/online-orders');
+    if (j['ok'] != true) return null;
+    final list = (j['orders'] ?? []) as List;
+    return list.map((e) => OnlineOrder.fromJson(Map<String, dynamic>.from(e))).toList();
+  }
 
   // ---- Menu + counter orders (POS sell mode) ----
   Future<Map<String, dynamic>> getMenu() => _get('/api/menu');

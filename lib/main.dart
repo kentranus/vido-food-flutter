@@ -57,8 +57,11 @@ class RootGate extends StatefulWidget {
   State<RootGate> createState() => _RootGateState();
 }
 
-class _RootGateState extends State<RootGate> {
+class _RootGateState extends State<RootGate> with WidgetsBindingObserver {
   bool _loading = true;
+  // App-level incoming-orders controller (POS/manage mode only — never kiosk):
+  // chime + alerts work on the PIN lock screen too, not only inside PosShell.
+  OnlineOrdersController? _ctrl;
   bool _cloudIn = false;
   bool _licChecked = false;
   bool _licAllowed = true;
@@ -69,7 +72,25 @@ class _RootGateState extends State<RootGate> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _boot();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _ctrl?.resume(); // refresh + fresh SSE socket
+  }
+
+  /// Start/stop the app-level controller to match Device Mode + license:
+  /// manage/POS → running (rings even on the PIN screen); kiosk/blocked → off.
+  void _syncOrdersController() {
+    final want = _cloudIn && _licAllowed && Api.instance.deviceMode != 'kiosk';
+    if (want && _ctrl == null) {
+      _ctrl = OnlineOrdersController()..start();
+    } else if (!want && _ctrl != null) {
+      _ctrl!.dispose();
+      _ctrl = null;
+    }
   }
 
   Future<void> _boot() async {
@@ -92,7 +113,10 @@ class _RootGateState extends State<RootGate> {
 
   void _startLicense() {
     _runLicense();
-    registerPushForStore(); // FCM token → backend (Android); no-op on web/iOS
+    // FCM token → backend. Kiosk tablets must NOT get order pushes: drop any
+    // token this device registered earlier (e.g. before it was switched to Kiosk).
+    if (Api.instance.deviceMode == 'kiosk') { unregisterPush(); } else { registerPushForStore(); }
+    _syncOrdersController();
     _licTimer?.cancel();
     _licTimer = Timer.periodic(const Duration(minutes: 5), (_) => _runLicense());
   }
@@ -101,14 +125,23 @@ class _RootGateState extends State<RootGate> {
     final r = await Api.instance.checkLicense();
     if (!mounted) return;
     setState(() { _licChecked = true; _licAllowed = r.allowed; _licReason = r.reason; });
+    _syncOrdersController();
   }
 
   @override
-  void dispose() { _licTimer?.cancel(); super.dispose(); }
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _licTimer?.cancel();
+    _ctrl?.dispose();
+    super.dispose();
+  }
 
   Future<void> _unlink() async {
+    unregisterPush(); // best effort before the session token goes away
     await Api.instance.logout();
     _licTimer?.cancel();
+    _ctrl?.dispose();
+    _ctrl = null;
     StaffStore.current = null;
     setState(() { _cloudIn = false; _licChecked = false; _licAllowed = true; _staff = null; });
   }
@@ -169,22 +202,33 @@ class _RootGateState extends State<RootGate> {
     if (Api.instance.deviceMode == 'kiosk') {
       return KioskScreen(onExit: () async {
         await Api.instance.setDeviceMode('manage');
+        registerPushForStore(); // back to POS → this device rings again
+        _syncOrdersController();
         if (mounted) setState(() {});
       });
     }
     // Staff PIN sign-in (POS only) — mirrors React gate 3.
     if (_staff == null) {
-      return PinLockScreen(
+      final pin = PinLockScreen(
         title: Api.instance.storeName.isEmpty ? 'Vido Food' : Api.instance.storeName,
         subtitle: 'Enter PIN to sign in',
         onUnlock: (s) => setState(() => _staff = s),
       );
+      // Locked POS still rings (controller is app-level); show what's waiting.
+      if (_ctrl == null) return pin;
+      return Stack(children: [pin, LockedOrdersBanner(ctrl: _ctrl!)]);
     }
     return PosShell(
       staff: _staff!,
+      ctrl: _ctrl,
       onLogout: () { StaffStore.current = null; setState(() => _staff = null); },
       onUnlink: _unlink,
-      onEnterKiosk: () async { await Api.instance.setDeviceMode('kiosk'); if (mounted) setState(() {}); },
+      onEnterKiosk: () async {
+        await Api.instance.setDeviceMode('kiosk');
+        unregisterPush();          // kiosk tablet: no order pushes
+        _syncOrdersController();   // and no chime/board polling
+        if (mounted) setState(() {});
+      },
     );
   }
 }

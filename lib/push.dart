@@ -67,6 +67,8 @@ Future<void> initPush() async {
 /// registers it with the backend, then wires the foreground listener.
 Future<void> registerPushForStore() async {
   if (!_supported || !_inited) return;
+  // A tablet running as Kiosk must never ring for the store's incoming orders.
+  if (Api.instance.deviceMode == 'kiosk') return;
   try {
     final fm = FirebaseMessaging.instance;
     final settings = await fm.requestPermission(alert: true, badge: true, sound: true);
@@ -83,7 +85,7 @@ Future<void> registerPushForStore() async {
       await Api.instance.registerFcmToken(token);
     }
     fm.onTokenRefresh.listen((t) {
-      if (t.isNotEmpty && Api.instance.isLoggedIn) Api.instance.registerFcmToken(t);
+      if (t.isNotEmpty && Api.instance.isLoggedIn && Api.instance.deviceMode != 'kiosk') Api.instance.registerFcmToken(t);
     });
 
     // Foreground push → show the heads-up alert + refresh the board now.
@@ -110,5 +112,22 @@ Future<void> registerPushForStore() async {
     FirebaseMessaging.onMessageOpenedApp.listen((_) => OnlineOrdersController.active?.refresh());
   } catch (e) {
     if (kDebugMode) print('[push] register failed: $e');
+  }
+}
+
+/// Device switched to Kiosk mode (or unlinked): remove this device's token on
+/// the backend and drop it locally so the kiosk never shows/rings order pushes.
+/// Safe no-op on web or when push was never initialised.
+Future<void> unregisterPush() async {
+  if (!_supported || !_inited) return;
+  try {
+    final fm = FirebaseMessaging.instance;
+    final token = await fm.getToken();
+    if (token != null && token.isNotEmpty && Api.instance.isLoggedIn) {
+      await Api.instance.unregisterFcmToken(token);
+    }
+    await fm.deleteToken();
+  } catch (e) {
+    if (kDebugMode) print('[push] unregister failed: $e');
   }
 }

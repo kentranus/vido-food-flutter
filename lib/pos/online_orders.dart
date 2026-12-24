@@ -50,6 +50,12 @@ String minsAgo(String iso) {
 class OnlineOrdersController extends ChangeNotifier {
   static OnlineOrdersController? active;
 
+  /// [fetch] is injectable for tests/previews; null result = offline/server
+  /// error → keep the last good list + chime state (never blank the board).
+  OnlineOrdersController({Future<List<OnlineOrder>?> Function()? fetch}) : _fetchOverride = fetch;
+  final Future<List<OnlineOrder>?> Function()? _fetchOverride;
+  Future<List<OnlineOrder>?> _fetch() => _fetchOverride != null ? _fetchOverride() : Api.instance.fetchOnlineOrdersOrNull();
+
   List<OnlineOrder> orders = [];
   List<OnlineOrder> queue = []; // NEW online orders awaiting accept (drives takeover)
   bool online = true;
@@ -63,12 +69,19 @@ class OnlineOrdersController extends ChangeNotifier {
   Timer? _cfgPoll;
   http.Client? _sseClient;
   StreamSubscription? _sseSub;
+  // Watchdog: server sends ": ping" every 25s; 60s of silence = dead socket
+  // (WiFi change, sleep) → reconnect at once instead of waiting for the poll.
+  DateTime _lastSseAt = DateTime.now();
+  Timer? _sseWatch;
+  static const sseStaleAfter = Duration(seconds: 60);
   // Audio players are created on first use (chime/alert) — same behavior, but
   // the POS shell no longer initialises the audio plugin just by opening.
   AudioPlayer? _playerI, _tingI;
   AudioPlayer get _player => _playerI ??= AudioPlayer();
   AudioPlayer get _ting => _tingI ??= AudioPlayer();
   bool _chiming = false;
+  /// True while the new-order chime loop is playing (test/diagnostic hook).
+  bool get chiming => _chiming;
 
   // Kiosk Setup → auto-handling flags (kioskKitchen defaults ON — it was
   // previously hardcoded; everything else defaults OFF = previous behavior).
@@ -96,11 +109,20 @@ class OnlineOrdersController extends ChangeNotifier {
     } catch (_) {}
   }
 
+  /// App back in the foreground: refresh now and rebuild the SSE socket (the
+  /// OS freezes sockets/timers while backgrounded).
+  void resume() {
+    if (_poll == null) return;
+    refresh();
+    _reconnectSse(immediate: true);
+  }
+
   @override
   void dispose() {
     if (active == this) active = null;
     _poll?.cancel();
     _cfgPoll?.cancel();
+    _sseWatch?.cancel();
     _sseSub?.cancel();
     _sseClient?.close();
     _playerI?.dispose();
@@ -115,23 +137,37 @@ class OnlineOrdersController extends ChangeNotifier {
       _sseClient = http.Client();
       final req = http.Request('GET', uri)..headers['accept'] = 'text/event-stream';
       final resp = await _sseClient!.send(req);
+      _lastSseAt = DateTime.now();
+      _sseWatch?.cancel();
+      _sseWatch = Timer.periodic(const Duration(seconds: 15), (_) {
+        if (DateTime.now().difference(_lastSseAt) > sseStaleAfter) _reconnectSse(immediate: true);
+      });
       _sseSub = resp.stream.transform(utf8.decoder).transform(const LineSplitter()).listen(
-        (line) { if (line.startsWith('data:') || line.startsWith('event:')) refresh(); },
+        (line) {
+          _lastSseAt = DateTime.now(); // any line (incl. ": ping") = alive
+          if (line.startsWith('data:') || line.startsWith('event:')) refresh();
+        },
         onDone: _reconnectSse, onError: (_) => _reconnectSse(), cancelOnError: true,
       );
     } catch (_) { _reconnectSse(); }
   }
 
-  void _reconnectSse() {
+  void _reconnectSse({bool immediate = false}) {
+    _sseWatch?.cancel(); _sseWatch = null;
     _sseSub?.cancel(); _sseClient?.close(); _sseClient = null;
     // back off then retry (poll keeps data fresh meanwhile)
-    Future.delayed(const Duration(seconds: 10), () { if (active == this) _connectSse(); });
+    Future.delayed(Duration(seconds: immediate ? 0 : 10), () { if (active == this && _sseClient == null) _connectSse(); });
   }
 
   Future<void> refresh() async {
-    if (!Api.instance.isLoggedIn) return;
-    final list = await Api.instance.fetchOnlineOrders();
-    // fetchOnlineOrders returns [] on offline/error; treat empty-after-data as offline blip only if it errored.
+    if (_fetchOverride == null && !Api.instance.isLoggedIn) return;
+    final list = await _fetch();
+    if (list == null) {
+      // Offline / server error: keep the last good list, queue and chime —
+      // an order still waiting for Accept must not go silent on a WiFi blip.
+      if (online) { online = false; notifyListeners(); }
+      return;
+    }
     final activeOrders = list.where((o) => columnOf(o.status, o.source) != null).toList()
       ..sort((a, b) => (b.createdAt).compareTo(a.createdAt));
     orders = activeOrders;
@@ -155,7 +191,7 @@ class OnlineOrdersController extends ChangeNotifier {
       if (isKiosk && !_kioskPrinted.contains(o.id)) {
         _kioskPrinted.add(o.id);
         if (!_first) {
-          _ting.play(AssetSource('sounds/order_alert.wav'));
+          _tingOnce();
           if (_flag('kioskKitchen')) _printTicket(o);
           if (_flag('kioskReceipt') && !_receiptPrinted.contains(o.id)) { _receiptPrinted.add(o.id); _printCustomerReceipt(o); }
         }
@@ -176,7 +212,7 @@ class OnlineOrdersController extends ChangeNotifier {
       if (isServerConfirmedOnline(o.status, o.source, seen: _seen.contains(o.id))) {
         _seen.add(o.id);
         if (_first) continue;
-        _ting.play(AssetSource('sounds/order_alert.wav'));
+        _tingOnce();
         if (o.shouldPrint) {
           var printedAny = false;
           if (_flag('onlineKitchen') && !_kioskPrinted.contains(o.id)) { _kioskPrinted.add(o.id); _printTicket(o); printedAny = true; }
@@ -213,6 +249,12 @@ class OnlineOrdersController extends ChangeNotifier {
         discount: o.discount, promoCode: o.promoCode,
         paymentMethod: o.isCard || o.paymentStatus == 'paid' ? 'card' : '');
     } catch (e) { if (kDebugMode) print('print receipt failed: $e'); }
+  }
+
+  /// One-shot ting (kiosk / server-confirmed online). Never throws — an audio
+  /// plugin hiccup must not break the refresh loop.
+  Future<void> _tingOnce() async {
+    try { await _ting.play(AssetSource('sounds/order_alert.wav')); } catch (_) {}
   }
 
   void _startChime() async {
@@ -562,4 +604,45 @@ class OrdersBoard extends StatelessWidget {
             child: Row(mainAxisSize: MainAxisSize.min, children: [Icon(icon, size: 14, color: c.bg), const SizedBox(width: 6),
               Text(label, style: TextStyle(color: c.bg, fontWeight: FontWeight.w900, fontSize: 13))])),
       );
+}
+
+/// Banner over the PIN lock screen: N new online orders are waiting for
+/// Accept (the app-level controller already rings). Tapping does nothing —
+/// staff must sign in; the takeover then opens inside PosShell.
+class LockedOrdersBanner extends StatelessWidget {
+  final OnlineOrdersController ctrl;
+  const LockedOrdersBanner({super.key, required this.ctrl});
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(animation: ctrl, builder: (context, _) {
+      final n = ctrl.queue.length;
+      if (n == 0) return const SizedBox.shrink();
+      return Positioned(top: 0, left: 0, right: 0, child: SafeArea(child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+        child: Material(
+          color: const Color(0xFFDC2626),
+          borderRadius: BorderRadius.circular(14),
+          elevation: 6,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+            child: Row(children: [
+              const Icon(Icons.notifications_active, color: Colors.white),
+              const SizedBox(width: 12),
+              Expanded(child: Text(
+                n == 1 ? '1 new online order waiting — sign in to accept'
+                       : '$n new online orders waiting — sign in to accept',
+                style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w700, fontSize: 15),
+              )),
+              TextButton(
+                onPressed: ctrl.stopChime,
+                style: TextButton.styleFrom(foregroundColor: Colors.white),
+                child: const Text('Mute'),
+              ),
+            ]),
+          ),
+        ),
+      )));
+    });
+  }
 }

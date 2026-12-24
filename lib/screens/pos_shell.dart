@@ -22,7 +22,11 @@ class PosShell extends StatefulWidget {
   final VoidCallback onUnlink;
   final VoidCallback onEnterKiosk;
   final String? previewSlug; // web preview only — see OrderView.previewSlug
-  const PosShell({super.key, required this.staff, required this.onLogout, required this.onUnlink, required this.onEnterKiosk, this.previewSlug});
+  /// App-level online-orders controller (lives in RootGate so the chime and
+  /// incoming-order alerts also work on the PIN lock screen). When null the
+  /// shell creates and owns its own — previews/tests keep working unchanged.
+  final OnlineOrdersController? ctrl;
+  const PosShell({super.key, required this.staff, required this.onLogout, required this.onUnlink, required this.onEnterKiosk, this.previewSlug, this.ctrl});
   @override
   State<PosShell> createState() => _PosShellState();
 }
@@ -64,17 +68,22 @@ class _PosShellState extends State<PosShell> {
   bool _menuOpen = false;
   bool _userMenuOpen = false;
   bool _panelOpen = false;
-  final ctrl = OnlineOrdersController();
+  late final OnlineOrdersController ctrl = widget.ctrl ?? OnlineOrdersController();
+  bool get _ownsCtrl => widget.ctrl == null;
 
   @override
   void initState() {
     super.initState();
-    ctrl.start();
+    if (_ownsCtrl) {
+      ctrl.start();
+    } else {
+      OnlineOrdersController.active = ctrl;
+    }
   }
 
   @override
   void dispose() {
-    ctrl.dispose();
+    if (_ownsCtrl) ctrl.dispose();
     super.dispose();
   }
 
